@@ -20,6 +20,9 @@ add_library(fpr_pure_m1 SHARED
     vision_tower.cu
     sampler_cxx.cu
     hsd_glue_cxx.cu
+    deepgemm_pure.cpp
+    engram_pure.cpp
+    wcache_pure.cpp
 )
 
 target_include_directories(fpr_pure_m1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -40,3 +43,7 @@ target_link_libraries(fpr_pure_m1 PUBLIC
 add_executable(test_m1 test_m1.cpp)
 target_link_libraries(test_m1 PRIVATE fpr_pure_m1)
 target_compile_options(test_m1 PRIVATE -O3 -Wall -Wextra)
+
+add_executable(test_m2 test_m2.cpp)
+target_link_libraries(test_m2 PRIVATE fpr_pure_m1)
+target_compile_options(test_m2 PRIVATE -O3 -Wall -Wextra)
