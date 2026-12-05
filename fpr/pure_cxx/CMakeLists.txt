@@ -103,3 +103,7 @@ target_include_directories(test_m4_libs PRIVATE
 )
 target_link_libraries(test_m4_libs PRIVATE CUDA::cudart dl)
 target_compile_options(test_m4_libs PRIVATE -O3 -Wall -Wextra)
+
+add_executable(test_m5_gpu_parity test_m5_gpu_parity.cpp)
+target_link_libraries(test_m5_gpu_parity PRIVATE fpr_pure_m1 CUDA::cudart)
+target_compile_options(test_m5_gpu_parity PRIVATE -O3 -Wall -Wextra)
