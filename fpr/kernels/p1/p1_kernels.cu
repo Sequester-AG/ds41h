@@ -3,8 +3,10 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#endif
 
 #include "p1_cabi.h"
 
@@ -131,6 +133,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_p1_tabl
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 // ---- pybind test entries (p1k_test.py): the same C entries on torch tensors, current stream
 namespace {
 FprCall call_of(const torch::Tensor& t) {
@@ -197,6 +200,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("to_local", &to_local);
   m.def("carry", &carry);
 }
+#endif  // FPR_PURE_CABI
 
 // ---- fpr_kwarm(dev): cudaFuncGetAttributes on every __global__ this .so launches (incl. the
 // template instances), on device dev (current device restored). Under CUDA_MODULE_LOADING=LAZY that loads the module at

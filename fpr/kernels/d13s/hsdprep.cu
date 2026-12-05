@@ -16,9 +16,11 @@
 //     tpos[i] / tslot[i] = rowexp's pos / own of row i (i < nt: steady decode = every row is a tail row)
 // Same integer formulas as the host; ONE CTA (shared-section writes, then a barrier, then the rank-specific reads).
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#endif
 #include "hsdprep_cabi.h"
 #include "../../engine/mixed_cxx/fpr_cabi_rec.h"
 
@@ -75,6 +77,7 @@ static int hsdprep_core(const FprHsdprepArgs* a) {   // "hsdprep.hsdprep"
   return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
 }
 
+#ifndef FPR_PURE_CABI
 void chk(const torch::Tensor& t, at::ScalarType dt, const char* n) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == dt && t.is_contiguous(), n, ": contiguous CUDA tensor of the right dtype");
 }
@@ -116,6 +119,7 @@ void hsdprep(torch::Tensor cs, torch::Tensor ce, torch::Tensor g_dslot, torch::T
   FPR_CABI_RECORD("hsdprep.hsdprep", a);
   TORCH_CHECK(hsdprep_core(&a) == FPR_OK, "hsdprep.hsdprep: launch error ", cudaGetErrorString(cudaPeekAtLastError()));
 }
+#endif  // FPR_PURE_CABI
 
 }  // namespace d13s
 
@@ -126,6 +130,8 @@ static const FprExtTable k_hsdprep_table = {FPR_CABI_VERSION, "hsdprep", "", 1, 
 __attribute__((visibility("default"))) const FprExtTable* fpr_hsdprep_table(void) { return &k_hsdprep_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("hsdprep", &d13s::hsdprep, "D13 steady decode: HSD's position-dependent tables on the device (one CTA)");
 }
+#endif  // FPR_PURE_CABI

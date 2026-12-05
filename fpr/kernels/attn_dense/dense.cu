@@ -12,10 +12,16 @@
 #ifndef DENSE_PDL
 #define DENSE_PDL 0  // 1: programmatic dependent launch (trigger at start, wait before reading inputs); opt-in build (ATTN2B_PDL=1)
 #endif
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAStream.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#endif
 
 #include "dense_cabi.h"
 
@@ -258,6 +264,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_attn_de
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 // ---- pybind (signatures, checks and behaviour unchanged; the launch is the C function above)
 static FprCall call_of(const torch::Tensor& t) {
   FprCall c;
@@ -366,3 +373,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("norm_rope", &norm_rope, "RMSNorm (reference rounding), optionally + RoPE of the last 64 dims (kv path)");
   m.def("norm_rope2", &norm_rope2, "both attention-prologue norms (q plain, kv + RoPE) in one launch");
 }
+#endif  // FPR_PURE_CABI

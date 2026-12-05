@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.20)
+project(fpr_pure_kernels LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 90a)
+endif()
+
+find_package(CUDAToolkit REQUIRED)
+
+set(FPR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "Path to fpr/ directory")
+set(KERNELS_DIR "${FPR_ROOT}/kernels")
+
+function(add_pure_kernel name src_rel)
+    cmake_parse_arguments(ARG "" "" "DEFS;INCLUDES;LIBS" ${ARGN})
+    set(tgt "fpr_k_${name}")
+    add_library(${tgt} SHARED "${KERNELS_DIR}/${src_rel}")
+    get_filename_component(src_dir "${KERNELS_DIR}/${src_rel}" DIRECTORY)
+    target_include_directories(${tgt} PRIVATE
+        "${src_dir}"
+        "${FPR_ROOT}/engine/mixed_cxx"
+        ${ARG_INCLUDES}
+    )
+    target_compile_definitions(${tgt} PRIVATE FPR_PURE_CABI=1 ${ARG_DEFS})
+    target_compile_options(${tgt} PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -diag-suppress=177 -Xcompiler=-fPIC>
+    )
+    target_link_libraries(${tgt} PRIVATE CUDA::cudart ${ARG_LIBS})
+endfunction()
+
+# Batch A: 14 core production C-ABI kernels
+add_pure_kernel(pagecopy     "pagecopy/pagecopy.cu")
+add_pure_kernel(p1           "p1/p1_kernels.cu")
+add_pure_kernel(tail_gather  "tail_gather/tail_gather.cu")
+add_pure_kernel(d13tail      "d13tail/d13tail.cu")
+add_pure_kernel(hsdprep      "d13s/hsdprep.cu")
+add_pure_kernel(rowexp       "rowexp/rowexp.cu")
+add_pure_kernel(attn_dense   "attn_dense/dense.cu" DEFS DENSE_PDL=0)
+add_pure_kernel(gatherk      "attn_dense/gather_k.cu")
+add_pure_kernel(ropeq64      "attn_dense/ropeq64.cu")
+add_pure_kernel(w8a16        "attn_dense/w8a16.cu" DEFS W8_ABL=0 W8_PROF=0 W8_DQ=1 LIBS CUDA::cuda_driver)
+add_pure_kernel(ctx3         "hsdtail/ctx3.cu")
+add_pure_kernel(dtail        "hsdtail/dtail.cu")
+add_pure_kernel(rtag         "hsdtail/rtag.cu")
+add_pure_kernel(xg           "hsdtail/xg.cu")
+
+# Batch B: 13 heavy production C-ABI kernels (Engram, Comm, mHC, Idx2f, MoE)
+add_pure_kernel(engram       "engram/engram.cu")
+add_pure_kernel(comm         "sp_layer/comm.cu")
+add_pure_kernel(comm_c1      "sp_layer/comm_c1.cu")
+add_pure_kernel(mhc          "sp_layer/mhc.cu")
+add_pure_kernel(mhcf         "mhc_fuse/mhcf.cu")
+set(CUTLASS_INC "" CACHE PATH "Optional header-only CUTLASS include directory")
+add_pure_kernel(idx2f_tab    "indexer2f/idx2f_tab.cu")
+add_pure_kernel(idx2f_cand   "indexer2f/idx2f_cand.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
+add_pure_kernel(idx2f_fcand8 "indexer2f/idx2f_fcand8.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
+add_pure_kernel(idx2f_pf4    "indexer2f/idx2f_pf4.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
+add_pure_kernel(idx2f_topk   "indexer2f/idx2f_topk.cu")
+add_pure_kernel(moe_x2       "moe_x2/moe_x2.cu" LIBS CUDA::cuda_driver)
+add_pure_kernel(moe_v4       "moe_v4/moe_v4_cabi.cu" LIBS CUDA::cuda_driver)
+add_pure_kernel(moe_v4r      "moe_v4/route2_cabi.cu")
+
+add_executable(test_m3 "${FPR_ROOT}/pure_cxx/test_m3.cpp")
+target_include_directories(test_m3 PRIVATE "${FPR_ROOT}/core/src/runtime" "${FPR_ROOT}/engine/mixed_cxx")
+target_link_libraries(test_m3 PRIVATE dl)
+target_compile_options(test_m3 PRIVATE -O3 -Wall -Wextra)

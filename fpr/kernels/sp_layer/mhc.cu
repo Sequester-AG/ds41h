@@ -18,8 +18,19 @@
 // K1b k_mhc_finish: grid = R rows, 256 threads: fixed-order reduction of the partials, split + Sinkhorn (one thread),
 //      collapse + RMSNorm (20 elements per thread).
 #include <cuda_bf16.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 
 namespace mhc {
 constexpr int D = 5120, HC = 4, NMIX = 24, NP = 25, CW = 32, NCH = D / CW;  // 160 chunks of 32 columns
@@ -599,6 +610,7 @@ __global__ void __launch_bounds__(THR) k_mhc_finish(
 // base [24], normw [D] f32 -> xn [R, 4, D] bf16, pre/post_n [R, 4], comb_n [R, 4, 4], out [R, D] bf16; part scratch
 // [20 * R * 25] f32.
 static bool g_attr = false;
+#ifndef FPR_PURE_CABI
 void boundary(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag,
               torch::Tensor fn, torch::Tensor scale, torch::Tensor base, torch::Tensor normw, double norm_eps,
               double hc_eps, int64_t iters, torch::Tensor xn, torch::Tensor pre_o, torch::Tensor post_o,
@@ -620,8 +632,10 @@ void boundary(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tens
       pre_o.data_ptr<float>(), post_o.data_ptr<float>(), comb_o.data_ptr<float>(), (__nv_bfloat16*)out.data_ptr(),
       mhc::Push{});
 }
+#endif  // FPR_PURE_CABI
 
 // boundary + the MoE prescale exponent of every output row (int32 [R]) from K1b (replaces msr::k_prescale for own rows)
+#ifndef FPR_PURE_CABI
 void boundary2(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag,
                torch::Tensor fn, torch::Tensor scale, torch::Tensor base, torch::Tensor normw, double norm_eps,
                double hc_eps, int64_t iters, torch::Tensor xn, torch::Tensor pre_o, torch::Tensor post_o,
@@ -643,9 +657,11 @@ void boundary2(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Ten
       pre_o.data_ptr<float>(), post_o.data_ptr<float>(), comb_o.data_ptr<float>(), (__nv_bfloat16*)out.data_ptr(),
       mhc::Push{}, ptok_o.data_ptr<int>());
 }
+#endif  // FPR_PURE_CABI
 
 // the same boundary, but the output row is pushed into every rank's all-gather buffer (slot `rank`, rows of R) with
 // release flags (W * R signals per round on each rank); bufs / flags: 4 tensors each (one per rank, peer-accessible)
+#ifndef FPR_PURE_CABI
 void boundary_push(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag,
                    torch::Tensor fn, torch::Tensor scale, torch::Tensor base, torch::Tensor normw, double norm_eps,
                    double hc_eps, int64_t iters, torch::Tensor xn, torch::Tensor pre_o, torch::Tensor post_o,
@@ -670,9 +686,11 @@ void boundary_push(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch:
       base.data_ptr<float>(), normw.data_ptr<float>(), R, (float)norm_eps, (float)hc_eps, (int)iters,
       pre_o.data_ptr<float>(), post_o.data_ptr<float>(), comb_o.data_ptr<float>(), nullptr, pu);
 }
+#endif  // FPR_PURE_CABI
 
 // boundary2 with the RS-sum folded into K1a: y = bf16(sum of recv [4, R, D] slots in rank order, fp32) after
 // flag >= *epoch * signals (comm.cu's k_rs_sum fused; its output bits). ptok_o may be empty (no prescale exponent).
+#ifndef FPR_PURE_CABI
 void boundary_rs(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t signals, torch::Tensor rs,
                  torch::Tensor post, torch::Tensor comb, torch::Tensor lag, torch::Tensor fn, torch::Tensor scale,
                  torch::Tensor base, torch::Tensor normw, double norm_eps, double hc_eps, int64_t iters, torch::Tensor xn,
@@ -693,9 +711,11 @@ void boundary_rs(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, in
       pre_o.data_ptr<float>(), post_o.data_ptr<float>(), comb_o.data_ptr<float>(), (__nv_bfloat16*)out.data_ptr(),
       mhc::Push{}, ptok_o.numel() ? ptok_o.data_ptr<int>() : nullptr);
 }
+#endif  // FPR_PURE_CABI
 
 // split boundary: k1a (optionally RS-folded), then k1b_out on the critical path and k1b_mix on any stream
 // after k1a (it reads only part). Together: the same outputs as boundary / boundary2 / boundary_rs, bit for bit.
+#ifndef FPR_PURE_CABI
 void k1a(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor fn, torch::Tensor xn,
          torch::Tensor part) {
   const int R = (int)y.size(0);
@@ -715,6 +735,7 @@ void k1a_rs(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t
       nullptr, (const __nv_bfloat16*)rs.data_ptr(), post.data_ptr<float>(), comb.data_ptr<float>(),
       (const float2*)fn.data_ptr(), R, (__nv_bfloat16*)xn.data_ptr(), part.data_ptr<float>(), fo);
 }
+#endif  // FPR_PURE_CABI
 static int k1b_out_core(const FprMhcK1bOutArgs* p) {   // C ABI "mhc.k1b_out": the launch of pybind k1b_out
   try {
     const int R = (int)p->R;
@@ -726,6 +747,7 @@ static int k1b_out_core(const FprMhcK1bOutArgs* p) {   // C ABI "mhc.k1b_out": t
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void k1b_out(torch::Tensor xn, torch::Tensor lag, torch::Tensor normw, double norm_eps, torch::Tensor out,
              torch::Tensor ptok_o) {
   const int R = (int)xn.size(0);
@@ -741,6 +763,7 @@ void k1b_mix(torch::Tensor part, int64_t R, torch::Tensor scale, torch::Tensor b
       (float)norm_eps, (float)hc_eps, (int)iters, pre_o.data_ptr<float>(), post_o.data_ptr<float>(),
       comb_o.data_ptr<float>(), nullptr, mhc::Push{}, nullptr);
 }
+#endif  // FPR_PURE_CABI
 
 // K1a split: k1a_x (phase 1, xn only; the critical path) + k1a_mix (part from xn; side stream) = k1a.
 static int k1a_x_core(const FprMhcK1aXArgs* p) {   // C ABI "mhc.k1a_x"
@@ -755,6 +778,7 @@ static int k1a_x_core(const FprMhcK1aXArgs* p) {   // C ABI "mhc.k1a_x"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void k1a_x(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor xn) {
   const int R = (int)y.size(0);
   TORCH_CHECK(MHC_ROWS_OK(R), "mhc k1a_x: rows per call");
@@ -779,10 +803,12 @@ void k1a_mix(torch::Tensor xn, int64_t R, torch::Tensor fn, torch::Tensor part) 
       nullptr, nullptr, nullptr, nullptr, (const float2*)fn.data_ptr(), (int)R, (__nv_bfloat16*)xn.data_ptr(),
       part.data_ptr<float>());
 }
+#endif  // FPR_PURE_CABI
 
 // fn [24, 4 * D] fp32 -> B fragments [160 chunks][16 k-steps][3 n-tiles][hi, lo][32 lanes] float2 (tf32 bit patterns):
 // lane (g, t), reg q: k_local = 8 s + t + 4 q (chunk-local k = 32 copy + column), n = 8 n-tile + g. hi = tf32(fn) (round
 // to nearest, ties away, as cvt.rna), lo = tf32(fn - hi).
+#ifndef FPR_PURE_CABI
 torch::Tensor prep_fn(torch::Tensor fn) {
   auto f = fn.contiguous().to(torch::kFloat32).view({mhc::NMIX, mhc::HC, mhc::NCH, mhc::CW});  // [n][copy][ch][col]
   auto fk = f.permute({2, 1, 3, 0}).contiguous().view({mhc::NCH, mhc::HC * mhc::CW, mhc::NMIX});  // [ch][k_local][n]
@@ -813,6 +839,7 @@ torch::Tensor prep_fn(torch::Tensor fn) {
   }
   return out;
 }
+#endif  // FPR_PURE_CABI
 
 // ---- C ABI (fpr_cabi.h): table. No init entry: no per-device state (no dynamic SMEM, no attributes).
 extern "C" {
@@ -826,6 +853,7 @@ static const FprExtTable k_mhc_table = {FPR_CABI_VERSION, "mhc", "", 2, k_mhc_fn
 __attribute__((visibility("default"))) const FprExtTable* fpr_mhc_table(void) { return &k_mhc_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("boundary", &boundary);
   m.def("boundary2", &boundary2);
@@ -840,6 +868,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("k1b_mix", &k1b_mix);
   m.def("prep_fn", &prep_fn);
 }
+#endif  // FPR_PURE_CABI
 
 // ---- fpr_kwarm(dev): cudaFuncGetAttributes on every __global__ this .so launches (incl. the
 // template instances), on device dev (current device restored). Under CUDA_MODULE_LOADING=LAZY that loads the module at

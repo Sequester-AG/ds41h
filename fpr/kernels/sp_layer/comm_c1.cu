@@ -12,9 +12,22 @@
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#else
+#include <cuda_runtime.h>
+#include <cuda_fp8.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 
 namespace spc1 {
 constexpr int W = 4, THR = 512;
@@ -962,11 +975,13 @@ static int launch_c(cudaStream_t st, void (*k)(KArgs...), int grid, int block, A
   return e == cudaSuccess && l == cudaSuccess ? FPR_OK : FPR_E_CUDA;
 }
 // pybind side: the FprCall of the current stream (ENG_C1_PDL latched first, as the first launch always did)
+#ifndef FPR_PURE_CABI
 static FprCall pyc(const torch::Tensor& t, int64_t rank) {
   (void)pdl_on();
   return FprCall{at::cuda::getCurrentCUDAStream(), (int)t.get_device(), (int)rank};
 }
 static void chk(int rc, const char* what) { TORCH_CHECK(rc == FPR_OK, what, ": C core error ", rc); }
+#endif  // FPR_PURE_CABI
 
 static spc1::Peers peers_c(void* const* bufs, uint32_t* const* flags) {
   spc1::Peers p;
@@ -976,10 +991,12 @@ static spc1::Peers peers_c(void* const* bufs, uint32_t* const* flags) {
   }
   return p;
 }
+#ifndef FPR_PURE_CABI
 template <typename A>
 static void peers_py(A& ca, const std::vector<torch::Tensor>& bufs, const std::vector<torch::Tensor>& flags) {
   for (int s = 0; s < spc1::W; ++s) ca.bufs[s] = bufs[s].data_ptr(), ca.flags[s] = (uint32_t*)flags[s].data_ptr();
 }
+#endif  // FPR_PURE_CABI
 
 static int ag_push2v_core(const FprCommC1AgPush2vArgs* p) {   // C ABI "comm_c1.ag_push2v": the launch of pybind ag_push2v
   try {
@@ -991,6 +1008,7 @@ static int ag_push2v_core(const FprCommC1AgPush2vArgs* p) {   // C ABI "comm_c1.
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void ag_push2v(torch::Tensor src, torch::Tensor src2, int64_t rank, std::vector<torch::Tensor> bufs,
                std::vector<torch::Tensor> flags, std::vector<torch::Tensor> bufs2, torch::Tensor epoch, int64_t ncta) {
   const int R = (int)src.size(0), RB = (int)(src.numel() / src.size(0) * src.element_size());
@@ -1005,6 +1023,7 @@ void ag_push2v(torch::Tensor src, torch::Tensor src2, int64_t rank, std::vector<
   FPR_CABI_RECORD("comm_c1.ag_push2v", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(ag_push2v_core(&ca), "comm_c1 ag_push2v");
 }
+#endif  // FPR_PURE_CABI
 
 static int ag_push2v_wait_core(const FprCommC1AgPush2vWaitArgs* p) {   // C ABI "comm_c1.ag_push2v_wait"
   try {
@@ -1017,6 +1036,7 @@ static int ag_push2v_wait_core(const FprCommC1AgPush2vWaitArgs* p) {   // C ABI 
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void ag_push2v_wait(torch::Tensor src, torch::Tensor src2, int64_t rank, std::vector<torch::Tensor> bufs,
                     std::vector<torch::Tensor> flags, std::vector<torch::Tensor> bufs2, torch::Tensor epoch, int64_t ncta,
                     torch::Tensor myflag, int64_t signals, torch::Tensor ticket) {
@@ -1033,6 +1053,7 @@ void ag_push2v_wait(torch::Tensor src, torch::Tensor src2, int64_t rank, std::ve
   FPR_CABI_RECORD("comm_c1.ag_push2v_wait", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(ag_push2v_wait_core(&ca), "comm_c1 ag_push2v_wait");
 }
+#endif  // FPR_PURE_CABI
 
 static int ag_rt_core(const FprCommC1AgRtArgs* p) {   // C ABI "comm_c1.ag_rt"
   try {
@@ -1046,6 +1067,7 @@ static int ag_rt_core(const FprCommC1AgRtArgs* p) {   // C ABI "comm_c1.ag_rt"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void ag_rt(torch::Tensor src, torch::Tensor logits, torch::Tensor bias, double route_scale, torch::Tensor valid,
            torch::Tensor ptok, torch::Tensor ids, torch::Tensor wts, torch::Tensor rrow, int64_t rank,
            std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags, std::vector<torch::Tensor> bufs2,
@@ -1068,6 +1090,7 @@ void ag_rt(torch::Tensor src, torch::Tensor logits, torch::Tensor bias, double r
   FPR_CABI_RECORD("comm_c1.ag_rt", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(ag_rt_core(&ca), "comm_c1 ag_rt");
 }
+#endif  // FPR_PURE_CABI
 
 static int rs_cpushv_core(const FprCommC1RsCpushvArgs* p) {   // C ABI "comm_c1.rs_cpushv"
   try {
@@ -1079,6 +1102,7 @@ static int rs_cpushv_core(const FprCommC1RsCpushvArgs* p) {   // C ABI "comm_c1.
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void rs_cpushv(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int64_t R, int64_t rank, std::vector<torch::Tensor> bufs,
                std::vector<torch::Tensor> flags, torch::Tensor epoch, int64_t ncta, torch::Tensor gr) {
   const int H = (int)Y.size(1);
@@ -1093,6 +1117,7 @@ void rs_cpushv(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int64_t
   FPR_CABI_RECORD("comm_c1.rs_cpushv", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(rs_cpushv_core(&ca), "comm_c1 rs_cpushv");
 }
+#endif  // FPR_PURE_CABI
 
 static int rs_pushv_core(const FprCommC1RsPushvArgs* p) {   // C ABI "comm_c1.rs_pushv"
   try {
@@ -1102,6 +1127,7 @@ static int rs_pushv_core(const FprCommC1RsPushvArgs* p) {   // C ABI "comm_c1.rs
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void rs_pushv(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags,
               torch::Tensor epoch, int64_t ncta, torch::Tensor gr) {
   const int R = (int)(part.size(0) / spc1::W), H = (int)part.size(1);
@@ -1114,6 +1140,7 @@ void rs_pushv(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> bufs,
   FPR_CABI_RECORD("comm_c1.rs_pushv", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(rs_pushv_core(&ca), "comm_c1 rs_pushv");
 }
+#endif  // FPR_PURE_CABI
 
 static int rs_sumv_core(const FprCommC1RsSumvArgs* p) {   // C ABI "comm_c1.rs_sumv"
   try {
@@ -1124,6 +1151,7 @@ static int rs_sumv_core(const FprCommC1RsSumvArgs* p) {   // C ABI "comm_c1.rs_s
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void rs_sumv(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t signals, torch::Tensor out, int64_t ncta,
              torch::Tensor gr, int64_t rank) {
   const int R = (int)recv.size(1), H = (int)recv.size(2);
@@ -1135,6 +1163,7 @@ void rs_sumv(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_
   FPR_CABI_RECORD("comm_c1.rs_sumv", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(rs_sumv_core(&ca), "comm_c1 rs_sumv");
 }
+#endif  // FPR_PURE_CABI
 
 static int tp_scatter_core(const FprCommC1TpScatterArgs* p) {   // C ABI "comm_c1.tp_scatter"
   try {
@@ -1147,6 +1176,7 @@ static int tp_scatter_core(const FprCommC1TpScatterArgs* p) {   // C ABI "comm_c
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void tp_scatter(torch::Tensor o, torch::Tensor valid, int64_t rank, std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags,
                 std::vector<torch::Tensor> vbufs, torch::Tensor epoch, int64_t ncta, torch::Tensor myflag, int64_t signals,
                 torch::Tensor ticket, torch::Tensor pos, torch::Tensor cos_sin) {
@@ -1165,6 +1195,7 @@ void tp_scatter(torch::Tensor o, torch::Tensor valid, int64_t rank, std::vector<
   FPR_CABI_RECORD("comm_c1.tp_scatter", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(tp_scatter_core(&ca), "comm_c1 tp_scatter");
 }
+#endif  // FPR_PURE_CABI
 
 static int tp_rs_core(const FprCommC1TpRsArgs* p) {   // C ABI "comm_c1.tp_rs"
   try {
@@ -1174,6 +1205,7 @@ static int tp_rs_core(const FprCommC1TpRsArgs* p) {   // C ABI "comm_c1.tp_rs"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void tp_rs(torch::Tensor part, torch::Tensor vm, int64_t rank, std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags,
            torch::Tensor epoch, int64_t ncta) {
   const int R = (int)(part.size(0) / spc1::W);
@@ -1186,6 +1218,7 @@ void tp_rs(torch::Tensor part, torch::Tensor vm, int64_t rank, std::vector<torch
   FPR_CABI_RECORD("comm_c1.tp_rs", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(tp_rs_core(&ca), "comm_c1 tp_rs");
 }
+#endif  // FPR_PURE_CABI
 
 static int tp_rs_sum_core(const FprCommC1TpRsSumArgs* p) {   // C ABI "comm_c1.tp_rs_sum"
   try {
@@ -1196,6 +1229,7 @@ static int tp_rs_sum_core(const FprCommC1TpRsSumArgs* p) {   // C ABI "comm_c1.t
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void tp_rs_sum(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t signals, torch::Tensor y, int64_t ncta,
                torch::Tensor valid) {
   const int R = (int)recv.size(1);
@@ -1208,6 +1242,7 @@ void tp_rs_sum(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int6
   FPR_CABI_RECORD("comm_c1.tp_rs_sum", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(tp_rs_sum_core(&ca), "comm_c1 tp_rs_sum");
 }
+#endif  // FPR_PURE_CABI
 
 static int tp_rsl_core(const FprCommC1TpRslArgs* p) {   // C ABI "comm_c1.tp_rsl"
   try {
@@ -1219,6 +1254,7 @@ static int tp_rsl_core(const FprCommC1TpRslArgs* p) {   // C ABI "comm_c1.tp_rsl
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void tp_rsl(torch::Tensor part, torch::Tensor vm, int64_t rank, std::vector<torch::Tensor> lbufs, torch::Tensor tick,
             torch::Tensor y, torch::Tensor valid, int64_t grid) {
   const int R = (int)(part.size(0) / spc1::W);
@@ -1233,6 +1269,7 @@ void tp_rsl(torch::Tensor part, torch::Tensor vm, int64_t rank, std::vector<torc
   FPR_CABI_RECORD("comm_c1.tp_rsl", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(tp_rsl_core(&ca), "comm_c1 tp_rsl");
 }
+#endif  // FPR_PURE_CABI
 
 static int rs_cpushl_core(const FprCommC1RsCpushlArgs* p) {   // C ABI "comm_c1.rs_cpushl"
   try {
@@ -1246,6 +1283,7 @@ static int rs_cpushl_core(const FprCommC1RsCpushlArgs* p) {   // C ABI "comm_c1.
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void rs_cpushl(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int64_t R, int64_t rank, std::vector<torch::Tensor> lbufs,
                torch::Tensor tick, torch::Tensor out, torch::Tensor gr, int64_t grid) {
   const int H = (int)Y.size(1);
@@ -1306,6 +1344,7 @@ void rtop_agw(torch::Tensor logits, torch::Tensor bias, double route_scale, torc
                (const unsigned*)my_rt_fl.data_ptr(), (unsigned*)rt_ep.data_ptr(), (unsigned*)ticket.data_ptr()),
       "comm_c1 rtop_agw");
 }
+#endif  // FPR_PURE_CABI
 
 // R8E/R8F: fused embed gather + 4-way HC broadcast (+ optional int32 token copy), 3-way parallel ld.cs unroll (100% bit-exact)
 __global__ void __launch_bounds__(256) k_embed_hc4(const uint4* __restrict__ emb, const long long* __restrict__ tok,
@@ -1329,6 +1368,7 @@ __global__ void __launch_bounds__(256) k_embed_hc4(const uint4* __restrict__ emb
 }
 
 // (not in the C table: the engine does not call it)
+#ifndef FPR_PURE_CABI
 void embed_hc4(torch::Tensor emb, torch::Tensor tok, torch::Tensor res0, torch::Tensor ids32) {
   const int R = (int)tok.size(0);
   TORCH_CHECK(emb.is_contiguous() && emb.dtype() == torch::kBFloat16 && emb.size(1) == 5120 &&
@@ -1340,7 +1380,9 @@ void embed_hc4(torch::Tensor emb, torch::Tensor tok, torch::Tensor res0, torch::
   chk(launch_c(c.stream, k_embed_hc4, R, 256, (const uint4*)emb.data_ptr(), (const long long*)tok.data_ptr(),
                (uint4*)res0.data_ptr(), ids_p, R), "comm_c1 embed_hc4");
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void arl(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> lbufs, torch::Tensor tick, torch::Tensor y, int64_t grid) {
   const int NR = (int)part.size(0);
   TORCH_CHECK(part.size(1) == 5120 && part.dtype() == torch::kFloat32 && part.is_contiguous() && y.dtype() == torch::kBFloat16 &&
@@ -1353,6 +1395,7 @@ void arl(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> lbufs, tor
                (unsigned*)tick.data_ptr(), (__nv_bfloat162*)y.data_ptr()),
       "comm_c1 arl");
 }
+#endif  // FPR_PURE_CABI
 
 // ---- C ABI (fpr_cabi.h): init + table. The only process state is the ENG_C1_PDL latch (no dynamic SMEM, no buffers).
 static int init_core(const FprCommC1InitArgs*) {   // "comm_c1.init": latch ENG_C1_PDL before the driver threads launch
@@ -1390,6 +1433,7 @@ static const FprExtTable k_comm_c1_table = {FPR_CABI_VERSION, "comm_c1", "", 12,
 __attribute__((visibility("default"))) const FprExtTable* fpr_comm_c1_table(void) { return &k_comm_c1_table; }
 }
 
+#ifndef FPR_PURE_CABI
 void swiglu_aq128_576(torch::Tensor gu, torch::Tensor q, torch::Tensor s) {
   const int M = (int)gu.size(0);
   const int MA = (M + 3) / 4 * 4;
@@ -1407,7 +1451,9 @@ void swiglu_aq128_576(torch::Tensor gu, torch::Tensor q, torch::Tensor s) {
     C10_CUDA_CHECK(cudaGetLastError());
   }
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void quant_rows(torch::Tensor x, torch::Tensor q, torch::Tensor s) {
   const int M = (int)x.size(0), N = (int)x.size(1);
   TORCH_CHECK(x.is_cuda() && q.is_cuda() && s.is_cuda() && x.scalar_type() == torch::kBFloat16 &&
@@ -1424,7 +1470,9 @@ void quant_rows(torch::Tensor x, torch::Tensor q, torch::Tensor s) {
     C10_CUDA_CHECK(cudaGetLastError());
   }
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("quant_rows", &quant_rows);
   m.def("swiglu_aq128_576", &swiglu_aq128_576);
@@ -1445,3 +1493,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rs_pushv", &rs_pushv);
   m.def("rs_sumv", &rs_sumv);
 }
+#endif  // FPR_PURE_CABI

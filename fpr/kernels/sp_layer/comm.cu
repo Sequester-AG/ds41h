@@ -12,9 +12,20 @@
 // red.release.sys.global.add on the receiver's flag; the waiter spins with ld.acquire.sys and then reads the data.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 
 namespace spc {
 constexpr int W = 4, THR = 512;
@@ -184,6 +195,7 @@ __global__ void __launch_bounds__(640) k_combine_push(const __nv_bfloat16* __res
 
 #include "comm_cabi.h"
 
+#ifndef FPR_PURE_CABI
 static spc::Peers peers(const std::vector<torch::Tensor>& bufs, const std::vector<torch::Tensor>& flags) {
   spc::Peers p;
   for (int s = 0; s < spc::W; ++s) {
@@ -192,6 +204,7 @@ static spc::Peers peers(const std::vector<torch::Tensor>& bufs, const std::vecto
   }
   return p;
 }
+#endif  // FPR_PURE_CABI
 // C-ABI variant: the W per-rank pointers of an Args struct
 static spc::Peers peers_c(void* const* bufs, uint32_t* const* flags) {
   spc::Peers p;
@@ -202,6 +215,7 @@ static spc::Peers peers_c(void* const* bufs, uint32_t* const* flags) {
   return p;
 }
 
+#ifndef FPR_PURE_CABI
 void enable_peers(int64_t n) {
   for (int a = 0; a < n; ++a) {
     cudaSetDevice(a);
@@ -213,6 +227,7 @@ void enable_peers(int64_t n) {
     }
   }
 }
+#endif  // FPR_PURE_CABI
 
 static int ag_push_core(const FprCommAgPushArgs* p) {   // C ABI "comm.ag_push": the launch of pybind ag_push
   try {
@@ -225,6 +240,7 @@ static int ag_push_core(const FprCommAgPushArgs* p) {   // C ABI "comm.ag_push":
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void ag_push(torch::Tensor src, int64_t rank, std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags,
              torch::Tensor epoch, int64_t ncta) {
   const int R = (int)src.size(0), RB = (int)(src.numel() / src.size(0) * src.element_size());
@@ -234,6 +250,7 @@ void ag_push(torch::Tensor src, int64_t rank, std::vector<torch::Tensor> bufs, s
   for (int s = 0; s < spc::W; ++s) ca.bufs[s] = bufs[s].data_ptr(), ca.flags[s] = (uint32_t*)flags[s].data_ptr();
   TORCH_CHECK(ag_push_core(&ca) == FPR_OK, "comm ag_push: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
 // f rows src [R, RB] to bufs (flags = the f flags), routing rows src2 [R, RB2] to bufs2 (no flags of their own)
 static int ag_push2_core(const FprCommAgPush2Args* p) {   // C ABI "comm.ag_push2": the launch of pybind ag_push2
@@ -247,6 +264,7 @@ static int ag_push2_core(const FprCommAgPush2Args* p) {   // C ABI "comm.ag_push
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void ag_push2(torch::Tensor src, torch::Tensor src2, int64_t rank, std::vector<torch::Tensor> bufs,
               std::vector<torch::Tensor> flags, std::vector<torch::Tensor> bufs2, torch::Tensor epoch, int64_t ncta) {
   const int R = (int)src.size(0), RB = (int)(src.numel() / src.size(0) * src.element_size());
@@ -258,6 +276,7 @@ void ag_push2(torch::Tensor src, torch::Tensor src2, int64_t rank, std::vector<t
     ca.bufs[s] = bufs[s].data_ptr(), ca.bufs2[s] = bufs2[s].data_ptr(), ca.flags[s] = (uint32_t*)flags[s].data_ptr();
   TORCH_CHECK(ag_push2_core(&ca) == FPR_OK, "comm ag_push2: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
 static int rs_push_core(const FprCommRsPushArgs* p) {   // C ABI "comm.rs_push"
   try {
@@ -269,6 +288,7 @@ static int rs_push_core(const FprCommRsPushArgs* p) {   // C ABI "comm.rs_push"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void rs_push(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags,
              torch::Tensor epoch, int64_t ncta) {
   const int R = (int)(part.size(0) / spc::W), H = (int)part.size(1);
@@ -277,6 +297,7 @@ void rs_push(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> bufs, 
   for (int s = 0; s < spc::W; ++s) ca.bufs[s] = bufs[s].data_ptr(), ca.flags[s] = (uint32_t*)flags[s].data_ptr();
   TORCH_CHECK(rs_push_core(&ca) == FPR_OK, "comm rs_push: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
 static int wait_core(const FprCommWaitArgs* p) {   // C ABI "comm.wait"
   try {
@@ -286,11 +307,13 @@ static int wait_core(const FprCommWaitArgs* p) {   // C ABI "comm.wait"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void wait(torch::Tensor flag, torch::Tensor epoch, int64_t signals) {
   FprCommWaitArgs ca{{at::cuda::getCurrentCUDAStream(), (int)flag.get_device(), 0}, (const uint32_t*)flag.data_ptr(),
                      (const uint32_t*)epoch.data_ptr(), (uint32_t)signals};
   TORCH_CHECK(wait_core(&ca) == FPR_OK, "comm wait: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
 static int rs_sum_core(const FprCommRsSumArgs* p) {   // C ABI "comm.rs_sum"
   try {
@@ -302,6 +325,7 @@ static int rs_sum_core(const FprCommRsSumArgs* p) {   // C ABI "comm.rs_sum"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void rs_sum(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t signals, torch::Tensor out,
             int64_t ncta) {
   const int R = (int)recv.size(1), H = (int)recv.size(2);
@@ -310,7 +334,9 @@ void rs_sum(torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t
                       (int32_t)ncta};
   TORCH_CHECK(rs_sum_core(&ca) == FPR_OK, "comm rs_sum: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void combine_push(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int64_t R, int64_t rank,
                   std::vector<torch::Tensor> bufs, std::vector<torch::Tensor> flags, torch::Tensor epoch, int64_t ncta) {
   const int H = (int)Y.size(1), T = (int)(slotmap.numel() / 6);
@@ -319,6 +345,7 @@ void combine_push(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int6
       sh.numel() ? (const __nv_bfloat16*)sh.data_ptr() : nullptr, H, (int)R, T, (int)rank, peers(bufs, flags),
       (unsigned*)epoch.data_ptr());
 }
+#endif  // FPR_PURE_CABI
 
 // copy-engine copy on the current stream between any two device buffers (UVA, peer access on): capturable as a memcpy
 // node (torch's cross-device copy_ is not); test_ce.py's copy-engine all-gather
@@ -331,12 +358,14 @@ static int peer_copy_core(const FprCommPeerCopyArgs* p) {   // C ABI "comm.peer_
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void peer_copy(torch::Tensor dst, torch::Tensor src) {
   TORCH_CHECK(dst.nbytes() == src.nbytes() && dst.is_contiguous() && src.is_contiguous(), "peer_copy: shapes");
   auto st = at::cuda::getCurrentCUDAStream();
   FprCommPeerCopyArgs ca{{st, (int)st.device_index(), 0}, dst.data_ptr(), src.data_ptr(), (int64_t)src.nbytes()};
   TORCH_CHECK(peer_copy_core(&ca) == FPR_OK, "comm peer_copy: cudaMemcpyAsync error");
 }
+#endif  // FPR_PURE_CABI
 
 // ---- C ABI (fpr_cabi.h): table. No init entry: no per-device state (no dynamic SMEM); enable_peers stays Python.
 extern "C" {
@@ -358,6 +387,7 @@ static const FprExtTable k_comm_table = {FPR_CABI_VERSION, "comm", "", 6, k_comm
 __attribute__((visibility("default"))) const FprExtTable* fpr_comm_table(void) { return &k_comm_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("peer_copy", &peer_copy);
   m.def("combine_push", &combine_push);
@@ -368,3 +398,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wait", &wait);
   m.def("rs_sum", &rs_sum);
 }
+#endif  // FPR_PURE_CABI

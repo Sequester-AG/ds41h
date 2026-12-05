@@ -45,12 +45,18 @@
 // grid is one resident wave), then each CTA of the tile reduces a token slice over the S partials in the fixed order
 // 0..S-1 (all S loads of two items in flight); optional RoPE (cos / sin from SMEM); coalesced 16-byte bf16 stores.
 #include <atomic>
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAStream.h>
+#endif
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#endif
 
 #include <cstdint>
 
@@ -1410,6 +1416,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_w8a16_t
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 // ---- pybind (signature, checks, messages and behaviour unchanged; the launch is run() above)
 // x [ntok, Kx] bf16 (row stride multiple of 8), packed [nchunk, tiles, CHUNK] uint8 (chunk-major), y [ntok, >= N] bf16.
 void gemm(torch::Tensor x, torch::Tensor packed, torch::Tensor y, int64_t rows_per_group, int64_t kx_per_group, int64_t splits,
@@ -1523,3 +1530,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wide_launches", []() { return g_wide_launches.load(); }, "(obs) host launches / captures on the wide kernel");
   m.def("wide_fallbacks", []() { return g_wide_fallbacks.load(); }, "(obs) wide-eligible calls served by the narrow kernel");
 }
+#endif  // FPR_PURE_CABI

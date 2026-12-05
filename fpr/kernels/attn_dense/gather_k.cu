@@ -3,9 +3,11 @@
 // mixed-step driver's prefill attention (stage 1c, attn_prefill.attend). The per-element arithmetic is the CuTe kernel's
 // own PTX (vllm.cute_utils.cvt.fp8x4_to_bf16x4 + _bf16x2_mul), so the output is bit-identical; work split and staging
 // differ (one warp per gathered row, direct loads; every output element is written exactly once either way).
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#endif
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -127,6 +129,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_gatherk
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 // pybind: vLLM's argument order (out [num_reqs, M, 512] bf16 written in place)
 void gather(torch::Tensor out, torch::Tensor k_cache, torch::Tensor seq_lens, c10::optional<torch::Tensor> gather_lens,
             torch::Tensor block_table, int64_t block_size, int64_t offset) {
@@ -160,6 +163,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out"), py::arg("k_cache"), py::arg("seq_lens"), py::arg("gather_lens"), py::arg("block_table"),
         py::arg("block_size"), py::arg("offset"));
 }
+#endif  // FPR_PURE_CABI
 
 // ---- fpr_kwarm(dev): cudaFuncGetAttributes on every __global__ this .so launches (incl. the
 // template instances), on device dev (current device restored). Under CUDA_MODULE_LOADING=LAZY that loads the module at

@@ -28,10 +28,21 @@
 //  k_route's "stable rank by n_pad descending"; CTA 0 writes counts. PDL on the first kernel too (route2_config).
 // Buffers: route2_max_ec(T) = 384 + ceil(6T / 64) EC records / 9x / 40x tiles; route2_scratch_ints() int32 scratch (no
 // initialisation needed; one scratch per stream).
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <mutex>
+#endif  // FPR_PURE_CABI
 #include <cuda_runtime.h>
 #include <stdint.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#endif  // FPR_PURE_CABI
 
 #include <vector>
 
@@ -517,6 +528,7 @@ int64_t route2_ipt(int64_t T) {  // auto rule: 1 pair per thread up to T = 4096 
 // Drop-in for moe_raw's route(...): same arguments, buffers sized by route2_max_ec(T) / route2_scratch_ints().
 // route2x = route2 + ec8 (int32 >= route2_max_ec(T), or empty): the EC indices with n_pad 8 in their snake rank order,
 // their count in counts[6] (needs counts.numel() >= 7); for moe_raw's row-stream GEMM1 (gemm1r8).
+#ifndef FPR_PURE_CABI
 void route2x(torch::Tensor ids, torch::Tensor w, int64_t T, torch::Tensor ecs, torch::Tensor t1, torch::Tensor t2,
              torch::Tensor counts, torch::Tensor slotmap, torch::Tensor rts, int64_t grid, torch::Tensor inv,
              torch::Tensor ec8t);
@@ -599,8 +611,10 @@ void route2x(torch::Tensor ids, torch::Tensor w, int64_t T, torch::Tensor ecs, t
                                     invp, P, G, mec, tshift, (EC*)ecs.data_ptr(), (Tile*)t1.data_ptr(),
                                     (Tile*)t2.data_ptr(), counts.data_ptr<int>(), slotmap.data_ptr<int>(), sg, ec8));
 }
+#endif  // FPR_PURE_CABI
 // route2 reading ids / weights straight from the routing rows [T, 64 B] (int32 ids at bytes 0..23, fp32 weights at
 // 24..47; sp_layer's gather buffer gr): no .contiguous() copies. One-kernel path only (T <= the k_one limit).
+#ifndef FPR_PURE_CABI
 void route2r(torch::Tensor rows, int64_t T, torch::Tensor ecs, torch::Tensor t1, torch::Tensor t2, torch::Tensor counts,
              torch::Tensor slotmap, torch::Tensor rts, int64_t grid) {
   TORCH_CHECK(T > 0 && T <= g_one_max_t && rows.is_cuda() && rows.nbytes() >= (size_t)T * 64, "route2r: rows [T, 64 B], T <= k_one limit");
@@ -635,11 +649,13 @@ void route2r(torch::Tensor rows, int64_t T, torch::Tensor ecs, torch::Tensor t1,
                                     (EC*)ecs.data_ptr(), (Tile*)t1.data_ptr(), (Tile*)t2.data_ptr(), counts.data_ptr<int>(),
                                     slotmap.data_ptr<int>(), sg, (int*)nullptr, 16));
 }
+#endif  // FPR_PURE_CABI
 int64_t route2_max_ec(int64_t T) { return max_ec((int)T * TOPK); }
 int64_t route2_scratch_ints() { return RS_INTS; }
 int64_t route2_max_t() { return MAXT; }
 // tuning knobs (defaults 3, 1, 0, 1365): pdl bit 0 = k_fill PDL, bit 1 = k_rank / k_one PDL; k_fill CTAs per SM (< 0:
 // absolute cap); ipt 0 = auto; one_max_t: T up to which the single-kernel path runs (0..1365)
+#ifndef FPR_PURE_CABI
 void route2_config(int64_t pdl, int64_t fill_ctas_per_sm, int64_t ipt, int64_t one_max_t) {
   TORCH_CHECK(ipt == 0 || ipt == 1 || ipt == 2 || ipt == 4 || ipt == 8 || ipt == 16, "route2_config: ipt");
   TORCH_CHECK(one_max_t >= 0 && one_max_t * TOPK <= ONE_MAXS * ONE_SEG, "route2_config: one_max_t <= 2048");
@@ -648,11 +664,13 @@ void route2_config(int64_t pdl, int64_t fill_ctas_per_sm, int64_t ipt, int64_t o
   g_ipt = (int)ipt;
   g_one_max_t = (int)one_max_t;
 }
+#endif  // FPR_PURE_CABI
 int64_t route2_one_max_t() { return g_one_max_t; }
 
 #if R2_DBG
 __global__ void k_null1() {}
 __global__ void k_null2() { griddep_wait(); }
+#ifndef FPR_PURE_CABI
 void route2_null(int64_t nk, int64_t pdl, int64_t g1, int64_t g2) {  // launch floor: 1 or 2 empty kernels
   auto stream = at::cuda::getCurrentCUDAStream();
   k_null1<<<(unsigned)g1, R1_THREADS, 0, stream>>>();
@@ -678,8 +696,10 @@ void route2_dbg_reset() {
   for (int i : {20, 22, 23}) h[i] = 0x7fffffffffffffffll;
   C10_CUDA_CHECK(cudaMemcpyToSymbol(g_dbg, h, sizeof(h)));
 }
+#endif  // FPR_PURE_CABI
 #endif
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route2", &route2);
   m.def("route2x", &route2x);
@@ -696,3 +716,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route2_dbg_reset", &route2_dbg_reset);
 #endif
 }
+#endif  // FPR_PURE_CABI

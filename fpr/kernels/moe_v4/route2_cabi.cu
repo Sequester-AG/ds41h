@@ -5,18 +5,31 @@
 // moe_v4r_route2r: the served route2r statements (checks, the k_one launch config and arguments) on Args.stream. Served
 // host state -> init / arguments: the k_fill / k_one smem attributes (served: g_attr_dev, re-set whenever the device
 // changes) and the SM count (g_sms) -> moe_v4r.init per device; g_pdl / g_one_max_t (route2_config) -> Args.pdl / one_max_t.
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <mutex>
+#endif  // FPR_PURE_CABI
 
 #include <atomic>
 
 #include "fpr_cabi.h"
 #include "moe_v4_cabi.h"
 
+#ifndef FPR_PURE_CABI
 #pragma push_macro("PYBIND11_MODULE")
 #undef PYBIND11_MODULE
 #define PYBIND11_MODULE(name, variable) static void r2_bind(pybind11::module_& variable)
+#endif  // FPR_PURE_CABI
 #include "route2.cu"
+#ifndef FPR_PURE_CABI
 #pragma pop_macro("PYBIND11_MODULE")
+#endif  // FPR_PURE_CABI
 
 #if __has_include("moe_v4c_md5.h")
 #include "moe_v4c_md5.h"
@@ -95,13 +108,16 @@ __attribute__((visibility("default"))) const FprExtTable* fpr_moe_v4r_table(void
 
 // ---- pybind: thin callers of the same C functions
 namespace {
+#ifndef FPR_PURE_CABI
 void py_init(int64_t device) {
   MoeV4InitArgs a{};
   a.device = int32_t(device);
   const int rc = moe_v4r_init(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4r.init: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void py_route2r(torch::Tensor rows, int64_t T, torch::Tensor ecs, torch::Tensor t1, torch::Tensor t2, torch::Tensor counts,
                 torch::Tensor slotmap, int64_t grid, int64_t pdl, int64_t one_max_t) {
   TORCH_CHECK(rows.is_cuda() && rows.nbytes() >= (size_t)T * 64, "route2r: rows [T, 64 B]");
@@ -117,8 +133,10 @@ void py_route2r(torch::Tensor rows, int64_t T, torch::Tensor ecs, torch::Tensor 
   const int rc = moe_v4r_route2r(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4r.route2r: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 }  // namespace
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   r2_bind(m);   // route2.cu's module body (the served bindings)
   m.def("cabi_init", &py_init, "moe_v4r.init on the current device");
@@ -126,3 +144,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("cabi_max_ec", &moe_v4r_max_ec);
   m.def("cabi_args_sizes", []() { return std::vector<int64_t>{int64_t(sizeof(MoeV4InitArgs)), int64_t(sizeof(MoeV4Route2rArgs))}; });
 }
+#endif  // FPR_PURE_CABI

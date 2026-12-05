@@ -23,9 +23,20 @@
 //   fork's W8A16 kernel (kernels/attn_dense/w8a16.cu, R <= 128 per call) or cuBLAS on the exact bf16 dequant (prefill).
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 
 #include <cstdint>
 #include <vector>
@@ -563,6 +574,7 @@ static_assert(FPR_ENGRAM_NL == eg::NL && FPR_ENGRAM_NG == eg::NG && FPR_ENGRAM_N
 // ================================================================================================== bindings
 namespace {
 
+#ifndef FPR_PURE_CABI
 eg::HashParams make_hash_params(torch::Tensor mult, torch::Tensor prime, torch::Tensor off, int64_t pad_id, int64_t vocab) {
   TORCH_CHECK(mult.dtype() == torch::kInt64 && mult.numel() == eg::NL * eg::NG, "mult [2, 4] int64 (cpu)");
   TORCH_CHECK(prime.dtype() == torch::kInt64 && prime.numel() == eg::NL * eg::NC, "prime [2, 24] int64 (cpu)");
@@ -580,6 +592,7 @@ eg::HashParams make_hash_params(torch::Tensor mult, torch::Tensor prime, torch::
   hp.vocab = static_cast<int>(vocab);
   return hp;
 }
+#endif  // FPR_PURE_CABI
 
 struct HashCtx {  // host-side constant parameters (built once)
   eg::HashParams hp;
@@ -589,21 +602,27 @@ std::vector<HashCtx> g_hash;
 // the mutex keeps a C-path read off a reallocating push_back. Launch cores never touch g_hash (their Args carry the params).
 std::mutex g_hash_mu;
 
+#ifndef FPR_PURE_CABI
 int64_t hash_setup(torch::Tensor mult, torch::Tensor prime, torch::Tensor off, int64_t pad_id, int64_t vocab) {
   const eg::HashParams hp = make_hash_params(mult, prime, off, pad_id, vocab);
   std::lock_guard<std::mutex> lk(g_hash_mu);
   g_hash.push_back({hp});
   return static_cast<int64_t>(g_hash.size() - 1);
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void chk_i32(const torch::Tensor& t, const char* n) {
   TORCH_CHECK(t.is_cuda() && t.dtype() == torch::kInt32 && t.is_contiguous(), n, ": contiguous int32 CUDA");
 }
+#endif  // FPR_PURE_CABI
 
 // a core's return code in the pybind path (the launches' cudaGetLastError replaces C10_CUDA_KERNEL_LAUNCH_CHECK)
+#ifndef FPR_PURE_CABI
 void check_rc(int rc, const char* fn) {
   TORCH_CHECK(rc == FPR_OK, "engram ", fn, ": ", rc == FPR_E_ARG ? "invalid arguments" : "CUDA launch error", " (", rc, ")");
 }
+#endif  // FPR_PURE_CABI
 
 bool unroll_ok(int64_t u) { return u == 1 || u == 2 || u == 4 || u == 8; }
 
@@ -640,6 +659,7 @@ int hash_core(const FprEngramHashArgs* p) {   // C ABI "engram.hash": the launch
 // s_slot [S]; s_look [S, 3]; tmap [V]; ring int32 [slots, RING, 2]; out hash [>= T, 2, 24] int32, keep [>= T] uint8,
 // err [3] int32. Rows of a sequence are contiguous and position-consecutive (StepBatch order), so a row's sequence and
 // position come from the per-sequence arrays: no per-row host data.
+#ifndef FPR_PURE_CABI
 void hash(int64_t ctx, torch::Tensor ids, torch::Tensor counts, torch::Tensor s_row0, torch::Tensor s_nrows,
           torch::Tensor s_start, torch::Tensor s_slot, torch::Tensor s_look, torch::Tensor tmap, torch::Tensor ring, int64_t T,
           torch::Tensor out, torch::Tensor keep, torch::Tensor err) {
@@ -659,6 +679,7 @@ void hash(int64_t ctx, torch::Tensor ids, torch::Tensor counts, torch::Tensor s_
                              (int32_t)T, out.data_ptr<int>(), keep.data_ptr<uint8_t>(), err.data_ptr<int>()};
   check_rc(hash_core(&ca), "hash");
 }
+#endif  // FPR_PURE_CABI
 
 int gather_core(const FprEngramGatherArgs* p) {   // C ABI "engram.gather": the launch of pybind gather
   try {
@@ -701,6 +722,7 @@ int gather_core(const FprEngramGatherArgs* p) {   // C ABI "engram.gather": the 
 
 // tabs: device addresses of record 0 per selected layer; lidx: hash-layer index per selected layer; outs: bf16 [T, 24, 256];
 // lo / hi: [nl][24] ownership ranges. ctas / threads / unroll: launch shape (ctas = 0: enough CTAs for one record per group).
+#ifndef FPR_PURE_CABI
 void gather(torch::Tensor hash_ids, int64_t T, std::vector<int64_t> tabs, std::vector<int64_t> lidx, std::vector<torch::Tensor> outs,
             std::vector<int64_t> lo, std::vector<int64_t> hi, int64_t ctas, int64_t threads, int64_t unroll) {
   const c10::cuda::CUDAGuard guard_(hash_ids.device());
@@ -734,6 +756,7 @@ void gather(torch::Tensor hash_ids, int64_t T, std::vector<int64_t> tabs, std::v
   ca.unroll = static_cast<int32_t>(unroll);
   check_rc(gather_core(&ca), "gather");
 }
+#endif  // FPR_PURE_CABI
 
 int gather_ids_core(const FprEngramGatherIdsArgs* p) {   // C ABI "engram.gather_ids": the launch of pybind gather_ids
   try {
@@ -761,6 +784,7 @@ int gather_ids_core(const FprEngramGatherIdsArgs* p) {   // C ABI "engram.gather
   }
 }
 
+#ifndef FPR_PURE_CABI
 void gather_ids(int64_t tab, torch::Tensor ids, torch::Tensor out, int64_t ctas, int64_t threads, int64_t unroll) {
   const c10::cuda::CUDAGuard guard_(ids.device());
   TORCH_CHECK(ids.is_cuda() && ids.dtype() == torch::kInt64 && ids.is_contiguous(), "ids int64");
@@ -773,6 +797,7 @@ void gather_ids(int64_t tab, torch::Tensor ids, torch::Tensor out, int64_t ctas,
                                   ids.data_ptr<int64_t>(), n, out.data_ptr(), (int32_t)ctas, (int32_t)threads, (int32_t)unroll};
   check_rc(gather_ids_core(&ca), "gather_ids");
 }
+#endif  // FPR_PURE_CABI
 
 int expand_core(const FprEngramExpandArgs* p) {   // C ABI "engram.expand": the launch of pybind expand
   try {
@@ -788,6 +813,7 @@ int expand_core(const FprEngramExpandArgs* p) {   // C ABI "engram.expand": the 
   }
 }
 
+#ifndef FPR_PURE_CABI
 void expand(torch::Tensor urows, torch::Tensor inv, int64_t T, int64_t nl, int64_t l, torch::Tensor out) {
   const c10::cuda::CUDAGuard guard_(inv.device());
   chk_i32(inv, "inv");
@@ -797,7 +823,9 @@ void expand(torch::Tensor urows, torch::Tensor inv, int64_t T, int64_t nl, int64
                                (int32_t)T, (int32_t)nl, (int32_t)l, out.data_ptr()};
   check_rc(expand_core(&ca), "expand");
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void probe(int64_t tab, torch::Tensor ids, torch::Tensor sink, int64_t ctas, int64_t threads) {
   const c10::cuda::CUDAGuard guard_(ids.device());
   const int n = static_cast<int>(ids.numel());
@@ -806,6 +834,7 @@ void probe(int64_t tab, torch::Tensor ids, torch::Tensor sink, int64_t ctas, int
                                                   reinterpret_cast<unsigned*>(sink.data_ptr<int>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 
 int inject_core(const FprEngramInjectArgs* p) {   // C ABI "engram.inject": the launch of pybind inject (MODE 0 / MODE 1)
   try {
@@ -832,6 +861,7 @@ int inject_core(const FprEngramInjectArgs* p) {   // C ABI "engram.inject": the 
 // x_in: bf16 [T, 4, 5120] (mode 0) or y [T, 5120] + rs [T, 4, 5120] + post [T, 4] + comb [T, 4, 4] fp32 (mode 1);
 // kv bf16 [T, >= 25600] (row stride kv.stride(0)); qw / kw bf16 [4, 5120]; keep uint8 [T] or empty; out bf16 [T, 4, 5120];
 // gate_out fp32 [T, 4] or empty.
+#ifndef FPR_PURE_CABI
 void inject(int64_t T, c10::optional<torch::Tensor> x_in, c10::optional<torch::Tensor> y, c10::optional<torch::Tensor> rs,
             c10::optional<torch::Tensor> post, c10::optional<torch::Tensor> comb, torch::Tensor kv, torch::Tensor qw,
             torch::Tensor kw, c10::optional<torch::Tensor> keep, double eps, double clampv, torch::Tensor out,
@@ -874,6 +904,7 @@ void inject(int64_t T, c10::optional<torch::Tensor> x_in, c10::optional<torch::T
   }
   check_rc(inject_core(&ca), "inject");
 }
+#endif  // FPR_PURE_CABI
 
 int inject_rs_core(const FprEngramInjectRsArgs* p) {   // C ABI "engram.inject_rs": the launch of pybind inject_rs (MODE 2)
   try {
@@ -894,6 +925,7 @@ int inject_rs_core(const FprEngramInjectRsArgs* p) {   // C ABI "engram.inject_r
 
 // MODE 2: y from the RS receive slots (recv bf16 [4, R, D], flag / epoch uint32 device words, as kernels/sp_layer/mhc.cu
 // k1a_rs): the Engram layers' attention boundary can take the folded RS round directly.
+#ifndef FPR_PURE_CABI
 void inject_rs(int64_t T, torch::Tensor recv, torch::Tensor flag, torch::Tensor epoch, int64_t signals, torch::Tensor rs,
                torch::Tensor post, torch::Tensor comb, torch::Tensor kv, torch::Tensor qw, torch::Tensor kw,
                c10::optional<torch::Tensor> keep, double eps, double clampv, torch::Tensor out,
@@ -927,6 +959,7 @@ void inject_rs(int64_t T, torch::Tensor recv, torch::Tensor flag, torch::Tensor 
   ca.out = out.data_ptr();
   check_rc(inject_rs_core(&ca), "inject_rs");
 }
+#endif  // FPR_PURE_CABI
 
 int hc_post_core(const FprEngramHcPostArgs* p) {   // C ABI "engram.hc_post": the launch of pybind hc_post
   try {
@@ -941,6 +974,7 @@ int hc_post_core(const FprEngramHcPostArgs* p) {   // C ABI "engram.hc_post": th
   }
 }
 
+#ifndef FPR_PURE_CABI
 void hc_post(int64_t T, torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor out) {
   const c10::cuda::CUDAGuard guard_(y.device());
   if (T == 0) return;
@@ -949,6 +983,7 @@ void hc_post(int64_t T, torch::Tensor y, torch::Tensor rs, torch::Tensor post, t
                                post.data_ptr<float>(), comb.data_ptr<float>(), out.data_ptr()};
   check_rc(hc_post_core(&ca), "hc_post");
 }
+#endif  // FPR_PURE_CABI
 
 std::tuple<int64_t, std::string, int64_t> host_register(int64_t ptr, int64_t bytes, bool read_only) {
   unsigned flags = cudaHostRegisterMapped | cudaHostRegisterPortable;
@@ -1027,6 +1062,7 @@ int ring_copy_core(const FprEngramRingCopyArgs* p) {   // C ABI "engram.ring_cop
   }
 }
 
+#ifndef FPR_PURE_CABI
 // pybind twin (tests: the entry vs EngramPhys.ring_copy): dst_ring's device + current stream
 void ring_copy(torch::Tensor src_ring, torch::Tensor dst_ring, std::vector<int64_t> src_slots, std::vector<int64_t> dst_slots) {
   const c10::cuda::CUDAGuard guard_(dst_ring.device());
@@ -1052,6 +1088,7 @@ void ring_copy(torch::Tensor src_ring, torch::Tensor dst_ring, std::vector<int64
     check_rc(ring_copy_core(&a), "ring_copy");
   }
 }
+#endif  // FPR_PURE_CABI
 
 static int c_hash_params(const void* a) { return hash_params_core((const FprEngramHashParamsArgs*)a); }
 static int c_hash(const void* a) { return hash_core((const FprEngramHashArgs*)a); }
@@ -1077,6 +1114,7 @@ static const FprExtTable k_engram_table = {FPR_CABI_VERSION, "engram", "", 9, k_
 __attribute__((visibility("default"))) const FprExtTable* fpr_engram_table(void) { return &k_engram_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("hash_setup", &hash_setup);
   m.def("hash", &hash);
@@ -1091,3 +1129,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("host_register", &host_register);
   m.def("host_unregister", &host_unregister);
 }
+#endif  // FPR_PURE_CABI

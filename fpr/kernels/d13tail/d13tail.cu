@@ -10,9 +10,11 @@
 //            the indexer's tables: sl1 = valid ? pos + 1 : 0, sl2 = valid ? (pos + 1) // 2 : 0 (int32),
 //            cs1 = valid & paged >= 0 ? paged: -1, cs2 = ...
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#endif
 
 #include <cstdint>
 
@@ -189,6 +191,7 @@ __host__ inline void launch_tail(const Args& a, cudaStream_t st) {
 
 }  // namespace dt13
 
+#ifndef FPR_PURE_CABI
 namespace {
 
 template <typename T>
@@ -242,6 +245,7 @@ void tail(torch::Tensor rslot, torch::Tensor rbase, torch::Tensor b_start, torch
 }
 
 }  // namespace
+#endif  // FPR_PURE_CABI
 
 #include "d13tail_cabi.h"
 
@@ -277,4 +281,6 @@ static const FprFnEntry k_d13tail_fns[] = {{"d13tail.tail", c_d13tail, nullptr, 
 static const FprExtTable k_d13tail_table = {FPR_CABI_VERSION, "d13tail", "", 1, k_d13tail_fns};
 extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_d13tail_table(void) { return &k_d13tail_table; }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("tail", &tail); }
+#endif  // FPR_PURE_CABI

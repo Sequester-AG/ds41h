@@ -12,12 +12,18 @@
 #include <optional>
 #include <string>
 
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#endif
 
 #include "tail_gather_cabi.h"
-#include "tail_gather_md5.h"   // TAIL_GATHER_SRC_MD5 (written by tail_gather.py)
+#ifndef FPR_PURE_CABI
+#include "tail_gather_md5.h"
+#else
+#define TAIL_GATHER_SRC_MD5 "pure-cxx"
+#endif   // TAIL_GATHER_SRC_MD5 (written by tail_gather.py)
 
 namespace {
 
@@ -188,6 +194,7 @@ namespace {
 int c_run(const void* a) { return fpr_tail_gather_run(static_cast<const FprTailGatherArgs*>(a)); }
 int c_t_stage(const void* a) { return fpr_t_stage_run(static_cast<const FprTStageArgs*>(a)); }
 
+#ifndef FPR_PURE_CABI
 // pybind (rule 6): the same Args, the same C function, on the current stream of ix's device. Every key: a contiguous
 // row-major src / dst on ix's device with the same bytes per row; dst holds >= n rows. err: optional int32 [1] counter.
 void gather(torch::Tensor ix, std::vector<torch::Tensor> srcs, std::vector<torch::Tensor> dsts, std::optional<torch::Tensor> err) {
@@ -248,6 +255,7 @@ void t_stage(std::optional<torch::Tensor> ix, int64_t n, const std::string& a_ke
   const int rc = fpr_t_stage_run(&t);
   TORCH_CHECK(rc == FPR_OK, "tail_gather: t_stage rc ", rc);
 }
+#endif  // FPR_PURE_CABI
 
 }  // namespace
 
@@ -260,6 +268,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_tail_ga
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gather", &gather, "FPR_OP_TAIL_GATHER: dst[k][i] = src[k][ix[i]] for every key, one launch",
         pybind11::arg("ix"), pybind11::arg("srcs"), pybind11::arg("dsts"), pybind11::arg("err") = pybind11::none());
@@ -270,3 +279,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("tstage_args_size", []() { return (int64_t)sizeof(FprTStageArgs); });
   m.def("keys_size", []() { return (int64_t)sizeof(FprTgKeys); });
 }
+#endif  // FPR_PURE_CABI

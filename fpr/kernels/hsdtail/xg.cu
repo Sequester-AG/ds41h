@@ -6,9 +6,13 @@
 // consumers read). Mailboxes [2][W][nmax] per rank, double-buffered by call parity; each word is reset to the sentinel right
 // after it is read (a peer writes this parity again only two calls later, after the next call, which needs this rank).
 // Parity = a per-rank call counter, read by every CTA at start, bumped by the last CTA to finish.
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#endif
 
 namespace xg {
 constexpr int W = 4, THR = 256;
@@ -74,6 +78,7 @@ static int xgather_core(const FprXgGatherArgs* a) {   // "xg.xgather"
   }
 }
 
+#ifndef FPR_PURE_CABI
 void xgather(torch::Tensor src, torch::Tensor out, torch::Tensor box, std::vector<int64_t> peers, int64_t rank,
              torch::Tensor ctr) {
   using namespace xg;
@@ -89,6 +94,7 @@ void xgather(torch::Tensor src, torch::Tensor out, torch::Tensor box, std::vecto
   FPR_CABI_RECORD("xg.xgather", ca);
   TORCH_CHECK(xgather_core(&ca) == FPR_OK, "xg: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
 extern "C" {
 static int c_xgather(const void* a) { return xgather_core((const FprXgGatherArgs*)a); }
@@ -97,4 +103,6 @@ static const FprExtTable k_xg_table = {FPR_CABI_VERSION, "xg", "", 1, k_xg_fns};
 __attribute__((visibility("default"))) const FprExtTable* fpr_xg_table(void) { return &k_xg_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("xgather", &xgather); }
+#endif  // FPR_PURE_CABI

@@ -28,12 +28,25 @@
 // the compaction map is strictly increasing, so key order AND index order are preserved; rows with <= 2,048 blocks give a
 // compact row identical to the dense row [0, row_end).
 // CUDA-graph safe: no allocation, no host sync; every data-dependent bound is read on the device.
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 #include <cuda.h>
 #include <cudaTypedefs.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#endif  // FPR_PURE_CABI
 
 #include <cub/block/block_scan.cuh>
 
@@ -570,8 +583,12 @@ PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
   static PFN_cuTensorMapEncodeTiled_v12000 fn = [] {
     void* ptr = nullptr;
     cudaDriverEntryPointQueryResult q{};
-    TORCH_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000, cudaEnableDefault, &q) == cudaSuccess && ptr,
-                "cuTensorMapEncodeTiled not available");
+    cudaError_t ce = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000, cudaEnableDefault, &q);
+#ifndef FPR_PURE_CABI
+    TORCH_CHECK(ce == cudaSuccess && ptr, "cuTensorMapEncodeTiled not available");
+#else
+    if (ce != cudaSuccess || !ptr) { std::fprintf(stderr, "cuTensorMapEncodeTiled not available\n"); std::abort(); }
+#endif
     return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(ptr);
   }();
   return fn;
@@ -584,9 +601,11 @@ CUresult encode_rc(const void* base, int rank, const cuuint64_t* dims, const cuu
                      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 }
 
+#ifndef FPR_PURE_CABI
 void check_i32(const at::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kInt, name, ": int32 CUDA tensor expected");
 }
+#endif  // FPR_PURE_CABI
 
 constexpr int kMaxB = 1024;  // requests per call (task prefix in smem)
 
@@ -719,6 +738,7 @@ RunRes run_remap(const FprIdx2fCandRemapArgs& c) {
 }
 
 // pybind: the old messages
+#ifndef FPR_PURE_CABI
 void raise_run(const RunRes& r) {
   switch (r.e) {
     case RE_OK: return;
@@ -728,7 +748,9 @@ void raise_run(const RunRes& r) {
     default: C10_CUDA_CHECK(static_cast<cudaError_t>(r.detail));
   }
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 FprCall call_of(const at::Tensor& t) {
   FprCall c;
   c.stream = at::cuda::getCurrentCUDAStream();
@@ -736,10 +758,12 @@ FprCall call_of(const at::Tensor& t) {
   c.rank = 0;
   return c;
 }
+#endif  // FPR_PURE_CABI
 
 // ---- pybind (signatures, checks, messages and behaviour unchanged)
 // cand [rows, K] int32 (stride(1) == 1), ctx [rows] int32 contiguous (= context_lens [B, next_n]); outputs preallocated:
 // ublk [B, next_n*K], uslot [B, next_n*K, next_n], nunion [B], cblk [rows, >= K], clen [rows] (all int32, contiguous rows).
+#ifndef FPR_PURE_CABI
 void prep(at::Tensor cand, at::Tensor ctx, int64_t next_n, int64_t nwords_max, at::Tensor ublk, at::Tensor uslot,
           at::Tensor nunion, at::Tensor cblk, at::Tensor clen) {
   for (auto* p : {&cand, &ctx, &ublk, &uslot, &nunion, &cblk, &clen}) check_i32(*p, "prep");
@@ -774,10 +798,12 @@ void prep(at::Tensor cand, at::Tensor ctx, int64_t next_n, int64_t nwords_max, a
   c.clen = clen.data_ptr<int>();
   raise_run(run_prep(c, true));
 }
+#endif  // FPR_PURE_CABI
 
 // q [B, next_n, 32, 128] float8_e4m3fn contiguous; kv uint8 [num_pages, 64, 1, 132] (DeepGEMM fused layout, stride(0) =
 // page bytes); weights [>= B*next_n, 32] fp32 rows contiguous; ctx [B*next_n] int32; block_table [B, P] int32 stride(1) 1;
 // ublk / uslot / nunion from prep; out [B*next_n, cw] fp32 (stride(1) 1). Writes out[row, s] for s < clen[row] only.
+#ifndef FPR_PURE_CABI
 void logits(at::Tensor q, at::Tensor kv, at::Tensor weights, at::Tensor ctx, at::Tensor block_table, at::Tensor ublk,
             at::Tensor uslot, at::Tensor nunion, at::Tensor out, std::optional<at::Tensor> upk) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kFloat8_e4m3fn && q.dim() == 4 && q.is_contiguous(), "q: [B, next_n, 32, 128] fp8");
@@ -827,12 +853,14 @@ void logits(at::Tensor q, at::Tensor kv, at::Tensor weights, at::Tensor ctx, at:
   c.upk = upk ? upk->data_ptr<int>() : nullptr;
   raise_run(run_logits(c, true));
 }
+#endif  // FPR_PURE_CABI
 
 // idx2f DENSE logits (layers 2 / 8 / 14 / 20, in place of DeepGEMM sm90_fp8_paged_mqa_logits, same arithmetic): every
 // position [0, ctx[row]) of every row. q [B, next_n, 32, 128] e4m3; kv [num_pages, P, 1, 132] u8 with P = 64 (ratio 1) or
 // 32 (ratio 2), stride(0) = the page stride; weights [rows, 32] f32; ctx [rows] i32; block_table [B, >= ceil(max ctx / P)]
 // i32 (entries past a row's pages are never used for values that are kept); out [rows, >= max ctx] f32 (positions >= a
 // row's ctx are not written). Unlike DeepGEMM's JIT this is a torch extension: works on every device of one process.
+#ifndef FPR_PURE_CABI
 void logits_dense(at::Tensor q, at::Tensor kv, at::Tensor weights, at::Tensor ctx, at::Tensor block_table, at::Tensor out) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kFloat8_e4m3fn && q.dim() == 4 && q.is_contiguous(), "q: [B, next_n, 32, 128] fp8");
   const int B = int(q.size(0)), next_n = int(q.size(1));
@@ -871,8 +899,10 @@ void logits_dense(at::Tensor q, at::Tensor kv, at::Tensor weights, at::Tensor ct
   c.ld_out = out.stride(0);
   raise_run(run_logits_dense(c, true));
 }
+#endif  // FPR_PURE_CABI
 
 // idx [rows, k] int32 (stride(1) == 1), in place; cblk [rows, >= ceil(max index / 8)] int32 from prep.
+#ifndef FPR_PURE_CABI
 void remap(at::Tensor idx, at::Tensor cblk) {
   check_i32(idx, "remap idx");
   check_i32(cblk, "remap cblk");
@@ -889,6 +919,7 @@ void remap(at::Tensor idx, at::Tensor cblk) {
   c.ld_cblk = cblk.stride(0);
   raise_run(run_remap(c));
 }
+#endif  // FPR_PURE_CABI
 
 int64_t max_cand() { return kMaxCand; }
 int64_t block_size() { return kBlock; }
@@ -990,6 +1021,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_idx2f_c
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prep", &idx2f_cand::prep, "union / per-row compaction of the candidate blocks (DS41H_IDX_CAND)");
   m.def("logits", &idx2f_cand::logits, "candidate-only paged MQA logits (= DeepGEMM sm90_fp8_paged_mqa_logits arithmetic)");
@@ -999,3 +1031,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("block_size", &idx2f_cand::block_size);
   m.def("page_size", &idx2f_cand::page_size);
 }
+#endif  // FPR_PURE_CABI

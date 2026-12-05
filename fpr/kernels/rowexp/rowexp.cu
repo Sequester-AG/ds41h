@@ -16,9 +16,11 @@
 // Window pages per state slot sit in a ring of RB logical 32-token blocks (index block % RB, validated by the block id
 // stored with the page); missing pages count in err[0] and give -1.
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#endif
 
 #include <cstdint>
 
@@ -163,6 +165,7 @@ static int advance_core(const FprRowexpAdvanceArgs* a) {    // "rowexp.advance"
   return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
 }
 
+#ifndef FPR_PURE_CABI
 namespace {
 
 void chk(const torch::Tensor& t, at::ScalarType dt, const char* n) {
@@ -226,6 +229,7 @@ void expand(torch::Tensor slot, torch::Tensor row0, torch::Tensor nrows, torch::
 }
 
 }  // namespace
+#endif  // FPR_PURE_CABI
 
 extern "C" {
 static int c_ring_ops(const void* a) { return ring_ops_core((const FprRowexpRingOpsArgs*)a); }
@@ -239,8 +243,10 @@ static const FprExtTable k_rowexp_table = {FPR_CABI_VERSION, "rowexp", "", 3, k_
 __attribute__((visibility("default"))) const FprExtTable* fpr_rowexp_table(void) { return &k_rowexp_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("advance", &advance);
   m.def("ring_ops", &ring_ops);
   m.def("expand", &expand);
 }
+#endif  // FPR_PURE_CABI

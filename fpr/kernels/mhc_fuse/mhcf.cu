@@ -24,9 +24,21 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 #include "../pdl2.cuh"
 #include "mhcf_cabi.h"
 #include "../../engine/mixed_cxx/fpr_cabi_rec.h"   // rule 9: optional record hook
@@ -1138,11 +1150,18 @@ static CUtensorMap tmap(const void* p, int rows, int box_rows) {
   if (!g_encode) {
     cudaDriverEntryPointQueryResult q;
     void* fn = nullptr;
-    TORCH_CHECK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &fn, cudaEnableDefault, &q) == cudaSuccess && fn,
-                "mhcf: cuTensorMapEncodeTiled");
+    bool ok = (cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &fn, cudaEnableDefault, &q) == cudaSuccess && fn);
+#ifndef FPR_PURE_CABI
+    TORCH_CHECK(ok, "mhcf: cuTensorMapEncodeTiled");
+#else
+    if (!ok) {
+      fprintf(stderr, "mhcf: cuTensorMapEncodeTiled lookup failed\n");
+      abort();
+    }
+#endif
     g_encode = (PFN_cuTensorMapEncodeTiled_v12000)fn;
   }
-  CUtensorMap m;
+  CUtensorMap m{};
   cuuint64_t dims[2] = {(cuuint64_t)mhcf::D, (cuuint64_t)rows};
   cuuint64_t strides[1] = {(cuuint64_t)mhcf::D * 2};
   cuuint32_t box[2] = {(cuuint32_t)mhcf::COLS, (cuuint32_t)box_rows};
@@ -1150,12 +1169,20 @@ static CUtensorMap tmap(const void* p, int rows, int box_rows) {
   CUresult r = g_encode(&m, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(p), dims, strides, box, es,
                         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+#ifndef FPR_PURE_CABI
   TORCH_CHECK(r == CUDA_SUCCESS, "mhcf: tensor map encode failed ", (int)r);
+#else
+  if (r != CUDA_SUCCESS) {
+    fprintf(stderr, "mhcf: tensor map encode failed %d\n", (int)r);
+    abort();
+  }
+#endif
   return m;
 }
 // cudaFuncSetAttribute is per device: one bit per (kernel, device). A process-wide flag would leave GPUs 1-3
 // without the 109 KB dynamic-SMEM opt-in -> "invalid argument" at the first launch there.
 static unsigned long long g_attr_done[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#ifndef FPR_PURE_CABI
 template <typename K>
 static void smem_attr(K kern, int bytes, int which) {
   int dev = 0;
@@ -1165,6 +1192,7 @@ static void smem_attr(K kern, int bytes, int which) {
     g_attr_done[which] |= 1ull << dev;
   }
 }
+#endif  // FPR_PURE_CABI
 // C-ABI variant: no exceptions, the per-device bit set atomically (4 driver threads)
 template <typename K>
 static bool smem_attr_c(K kern, int bytes, int which) {
@@ -1177,6 +1205,7 @@ static bool smem_attr_c(K kern, int bytes, int which) {
   return true;
 }
 static int g_nrs = 0;
+#ifndef FPR_PURE_CABI
 static void same_dev(const torch::Tensor& a, std::initializer_list<torch::Tensor> ts) {
   for (const auto& t : ts) TORCH_CHECK(t.is_cuda() && t.device() == a.device(), "mhcf: all tensors on one device");
 }  // 0: auto (3 row splits = 240 CTAs on 132 SMs x 2)
@@ -1185,7 +1214,9 @@ static void check_rows(const torch::Tensor& t, int R, int inner, const char* wha
                   t.stride(0) == inner && ((uintptr_t)t.data_ptr() % 16) == 0,
               "mhcf: ", what, " must be [R, ...] rows-contiguous, 16-B aligned");
 }
+#endif  // FPR_PURE_CABI
 // scratch: >= R * (250 + 2560) fp32 (gpart [R][250] fp32, then in [R][D] bf16); the engine's part_mhc (160 R 25) fits.
+#ifndef FPR_PURE_CABI
 static void launch_fa(bool mix, torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag,
                       const float* fnf, torch::Tensor xn, torch::Tensor scratch, int64_t nrs) {
   using namespace mhcf;
@@ -1225,6 +1256,7 @@ void fa_x(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor c
           torch::Tensor scratch, int64_t nrs) {
   launch_fa(false, y, rs, post, comb, lag, nullptr, xn, scratch, nrs);
 }
+#endif  // FPR_PURE_CABI
 // ---------------------------------------------------------------------------------------------------------------- fa2
 // fa2: fa with the work split by role, so the MMA chains and the cluster hand-shake leave the phase-1
 // critical path (fa's profile: per 32-row sub-tile 1.9 K cycles phase 1, 3.5 K MMA, 6.5 K cluster, all in series).
@@ -1497,6 +1529,7 @@ static int fa2_core(const FprMhcfFaArgs* p) {   // C ABI "mhcf.fa": the launch o
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void fa2(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag, torch::Tensor fnf,
          torch::Tensor xn, torch::Tensor scratch, int64_t nrs) {
   using namespace mhcf;
@@ -1521,6 +1554,7 @@ void fa2(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor co
   FPR_CABI_RECORD("mhcf.fa", ca);   // rule 9 (fpr_cabi_rec.h)
   TORCH_CHECK(fa2_core(&ca) == FPR_OK, "mhcf fa: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 int64_t smem2_bytes() { return mhcf::S2_TOTAL; }
 // ------------------------------------------------------------------------------------------------------------- fmix
 // fmix: the mixes' part of the boundary from xn (the frow split: frow on the main stream, fmix +
@@ -1735,6 +1769,7 @@ static int fmix_core(const FprMhcfFmixArgs* p) {   // C ABI "mhcf.fmix"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void fmix(torch::Tensor xn, int64_t Rr, torch::Tensor fnf, torch::Tensor scratch, int64_t nrs) {
   using namespace mhcf;
   const c10::cuda::CUDAGuard dg(xn.device());
@@ -1751,6 +1786,7 @@ void fmix(torch::Tensor xn, int64_t Rr, torch::Tensor fnf, torch::Tensor scratch
   FPR_CABI_RECORD("mhcf.fmix", ca);   // rule 9 (fpr_cabi_rec.h)
   TORCH_CHECK(fmix_core(&ca) == FPR_OK, "mhcf fmix: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 // ------------------------------------------------------------------------------------------------------------ fmix2
 // fmix2: fmix without X warps. xn arrives as 4 TMA 3D boxes per sub-tile (one per copy: [32 rows][64
 // cols], 128-B swizzle), the M warps read their tf32 A fragments straight from the boxes (conflict-free) and accumulate
@@ -1908,6 +1944,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(F2_THR, 2)
 }  // namespace mhcf
 
 // xn [R, 4, D] as a 3D tensor {D, 4, R}, box {64, 1, 32}, 128-B swizzle
+#ifndef FPR_PURE_CABI
 static CUtensorMap tmap3(const void* p, int rows) {
   if (!g_encode) tmap(p, rows, mhcf::SUB);  // resolves the driver entry point
   CUtensorMap m;
@@ -1941,6 +1978,7 @@ void fmix2(torch::Tensor xn, int64_t Rr, torch::Tensor fnf, torch::Tensor scratc
   k_fmix2<<<dim3(NSL, k), F2_THR, F2_TOTAL, at::cuda::getCurrentCUDAStream()>>>(mx, a);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 
 
 // frow: y [R, D], rs [R, 4, D], post / lag [R, 4], comb [R, 16], normw [D] -> xn [R, 4, D], out [R, D], ptok [R] (or empty)
@@ -1956,6 +1994,7 @@ static int frow_core(const FprMhcfFrowArgs* p) {   // C ABI "mhcf.frow"
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void frow(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag, torch::Tensor normw,
           double norm_eps, torch::Tensor xn, torch::Tensor out, torch::Tensor ptok_o) {
   using namespace mhcf;
@@ -1980,6 +2019,7 @@ void frow(torch::Tensor y, torch::Tensor rs, torch::Tensor post, torch::Tensor c
   FPR_CABI_RECORD("mhcf.frow", ca);   // rule 9 (fpr_cabi_rec.h)
   TORCH_CHECK(frow_core(&ca) == FPR_OK, "mhcf frow: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
 
 // frow with y = the 4-slot reduce-scatter sum (slots [4, R, D] fp32 or bf16; flag / epoch / signals of the round)
@@ -2003,6 +2043,7 @@ static int frow_rs_core(const FprMhcfFrowRsArgs* p) {   // C ABI "mhcf.frow_rs":
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void frow_rs(torch::Tensor slots, torch::Tensor flag, torch::Tensor epoch, int64_t signals, torch::Tensor rs, torch::Tensor post,
              torch::Tensor comb, torch::Tensor lag, torch::Tensor normw, double norm_eps, torch::Tensor xn, torch::Tensor out,
              torch::Tensor ptok_o) {
@@ -2025,7 +2066,9 @@ void frow_rs(torch::Tensor slots, torch::Tensor flag, torch::Tensor epoch, int64
   FPR_CABI_RECORD("mhcf.frow_rs", ca);   // rule 9 (fpr_cabi_rec.h)
   TORCH_CHECK(frow_rs_core(&ca) == FPR_OK, "mhcf frow_rs: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void frow_rsl(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, torch::Tensor lbuf, torch::Tensor tick,
               torch::Tensor gr, int64_t rank, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag,
               torch::Tensor normw, double norm_eps, torch::Tensor xn, torch::Tensor out, torch::Tensor ptok_o) {
@@ -2054,10 +2097,13 @@ void frow_rsl(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, torch::T
                ptok_o.numel() ? ptok_o.data_ptr<int>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 static const __nv_bfloat16* in_of(torch::Tensor scratch, int R) {
   return (const __nv_bfloat16*)(scratch.data_ptr<float>() + mhcf::in_off(R));
 }
+#endif  // FPR_PURE_CABI
 static int g_fbo = 1;  // fb_out kernel: 1 = k_fb<1> (default: 32.0 us at 4,288 rows, 7.7 at 320), 2 = k_fbo_row (32.0 / 8.6), 4 = k_fbo4
 static int g_fbm = 8;  // fb_mix kernel: 8 = k_fbm8 (one warp per row, default), 1 = k_fb<2> (one 256-thread CTA per row)
 void set_fbm(int64_t k) { g_fbm = (int)k; }
@@ -2082,6 +2128,7 @@ static int fb_out_core(const FprMhcfFbOutArgs* p) {   // C ABI "mhcf.fb_out" (g_
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void fb_out(torch::Tensor scratch, int64_t R, torch::Tensor normw, double norm_eps, torch::Tensor out, torch::Tensor ptok_o) {
   const c10::cuda::CUDAGuard dg(scratch.device());
   same_dev(scratch, {normw, out});
@@ -2100,6 +2147,7 @@ void fb_out(torch::Tensor scratch, int64_t R, torch::Tensor normw, double norm_e
   FPR_CABI_RECORD("mhcf.fb_out", ca);   // rule 9 (fpr_cabi_rec.h)
   TORCH_CHECK(fb_out_core(&ca) == FPR_OK, "mhcf fb_out: CUDA launch error");
 }
+#endif  // FPR_PURE_CABI
 static int fb_mix_core(const FprMhcfFbMixArgs* p) {   // C ABI "mhcf.fb_mix" (g_fbm: an init-time setting)
   try {
     const int R = p->R;
@@ -2117,6 +2165,7 @@ static int fb_mix_core(const FprMhcfFbMixArgs* p) {   // C ABI "mhcf.fb_mix" (g_
     return FPR_E_CUDA;
   }
 }
+#ifndef FPR_PURE_CABI
 void fb_mix(torch::Tensor scratch, int64_t R, torch::Tensor scale, torch::Tensor base, double norm_eps, double hc_eps,
             int64_t iters, torch::Tensor pre_o, torch::Tensor post_o, torch::Tensor comb_o) {
   const c10::cuda::CUDAGuard dg(scratch.device());
@@ -2141,8 +2190,10 @@ void fb_all(torch::Tensor scratch, int64_t R, torch::Tensor scale, torch::Tensor
       post_o.data_ptr<float>(), comb_o.data_ptr<float>(), (__nv_bfloat16*)out.data_ptr(),
       ptok_o.numel() ? ptok_o.data_ptr<int>() : nullptr);
 }
+#endif  // FPR_PURE_CABI
 // fn [24, 4 D] fp32 (the checkpoint's hc_*_fn, = finish_mhc's *_raw) -> [160 ch][16 s][3 nt][32 lanes][2] fp32: lane (g, t),
 // q: chunk-local k = 8 s + t + 4 q (= 32 copy + column), n = 8 nt + g; mhc.cu prep_fn's gather without the hi / lo split.
+#ifndef FPR_PURE_CABI
 torch::Tensor prep_f(torch::Tensor fn) {
   using namespace mhcf;
   auto f = fn.contiguous().to(torch::kFloat32).view({24, HC, NCH, CW});
@@ -2154,7 +2205,9 @@ torch::Tensor prep_f(torch::Tensor fn) {
   auto idx = (kk * 24 + nn).reshape({-1}).to(dev);
   return fk.view({NCH, -1}).index_select(1, idx).view({NCH, KS, NT, 32, 2}).contiguous();
 }
+#endif  // FPR_PURE_CABI
 void set_nrs(int64_t k) { g_nrs = (int)k; }
+#ifndef FPR_PURE_CABI
 torch::Tensor prof_take() {  // [2048, 8] int64 cycle sums (MHCF_PROF builds), then zeroed
   auto t = torch::zeros({2048, 8}, torch::kInt64);
 #if MHCF_PROF
@@ -2164,6 +2217,7 @@ torch::Tensor prof_take() {  // [2048, 8] int64 cycle sums (MHCF_PROF builds), t
 #endif
   return t;
 }
+#endif  // FPR_PURE_CABI
 int64_t smem_bytes() { return mhcf::SM_TOTAL; }
 
 // ---- C ABI (fpr_cabi.h): init + table
@@ -2195,6 +2249,7 @@ static const FprExtTable k_mhcf_table = {FPR_CABI_VERSION, "mhcf", "", 7, k_mhcf
 __attribute__((visibility("default"))) const FprExtTable* fpr_mhcf_table(void) { return &k_mhcf_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fa", &fa2);   // the boundary's streaming kernel (warp-specialized fa2)
   m.def("fa1", &fa);   // the first version (one role per phase; 2x slower), kept for A/B
@@ -2216,3 +2271,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prof_take", &prof_take);
   m.def("smem_bytes", &smem_bytes);
 }
+#endif  // FPR_PURE_CABI

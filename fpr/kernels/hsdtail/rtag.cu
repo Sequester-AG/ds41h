@@ -8,9 +8,13 @@
 // signals every destination once more. Receivers wait for epoch * W * (NC + 1) signals (comm.cu's k_wait): each of the W
 // source ranks sends NC f signals + 1 routing signal to every destination.
 #include <cuda_bf16.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#endif
 
 namespace rt {
 constexpr int W = 4, D = 5120, NE = 128, TOPK = 3, THR = 256, NWP = THR / 32, MAXR = 4, KIT = (D + 8 * THR - 1) / (8 * THR);
@@ -184,6 +188,7 @@ static int rtag_core(const FprRtagArgs* a) {   // "rtag.rtag"
   }
 }
 
+#ifndef FPR_PURE_CABI
 void rtag(torch::Tensor f, torch::Tensor gate, torch::Tensor gbias, torch::Tensor lg, torch::Tensor cnt, torch::Tensor rows,
           torch::Tensor dslot, int64_t r0, int64_t kq, int64_t rank, int64_t nc, std::vector<torch::Tensor> fbufs,
           std::vector<torch::Tensor> rbufs, std::vector<torch::Tensor> flags, torch::Tensor epoch) {
@@ -209,6 +214,7 @@ void rtag(torch::Tensor f, torch::Tensor gate, torch::Tensor gbias, torch::Tenso
   FPR_CABI_RECORD("rtag.rtag", ca);
   TORCH_CHECK(rtag_core(&ca) == FPR_OK, "rtag: launch error");
 }
+#endif  // FPR_PURE_CABI
 
 extern "C" {
 static int c_rtag(const void* a) { return rtag_core((const FprRtagArgs*)a); }
@@ -217,4 +223,6 @@ static const FprExtTable k_rtag_table = {FPR_CABI_VERSION, "rtag", "", 1, k_rtag
 __attribute__((visibility("default"))) const FprExtTable* fpr_rtag_table(void) { return &k_rtag_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("rtag", &rtag); }
+#endif  // FPR_PURE_CABI

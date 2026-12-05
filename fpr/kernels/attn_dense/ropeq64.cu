@@ -8,9 +8,11 @@
 // C ABI: the launch is a C function on a plain
 // argument struct and an explicit stream (caller-owned out / scales), exported through fpr_ropeq64_table(); the pybind
 // function allocates as before and calls the same launch. Kernel unchanged.
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
+#endif
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -123,6 +125,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_ropeq64
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 std::vector<torch::Tensor> inv_rope_fp8_quant(torch::Tensor o, torch::Tensor positions, torch::Tensor cache, int64_t n_groups) {
   TORCH_CHECK(o.is_cuda() && o.scalar_type() == torch::kBFloat16 && o.dim() == 3 && o.size(2) == 512 && o.stride(2) == 1,
               "o must be bf16 [T, H, 512]");
@@ -159,3 +162,4 @@ std::vector<torch::Tensor> inv_rope_fp8_quant(torch::Tensor o, torch::Tensor pos
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("inv_rope_fp8_quant", &inv_rope_fp8_quant, "inverse RoPE + 1x128 FP8 quant of the attention output, G x 8 heads");
 }
+#endif  // FPR_PURE_CABI

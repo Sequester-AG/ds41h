@@ -7,9 +7,14 @@
 // peer access). A pure byte copy: the destination bytes equal the source bytes (bitwise by construction).
 // C ABI: the pybind function and the table entry share launch(): same kernel, same
 // grid, same arguments (fpr_cabi.h rule 6); the kernel itself is unchanged (SASS gate).
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#endif
 #include <cstdint>
 
 #include "pagecopy_cabi.h"
@@ -60,6 +65,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_pagecop
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 // src_ptr / dst_ptr: pool base addresses; sp / dp: int64 page ids on the CURRENT device (the launch device, normally the
 // destination's GPU); page_bytes: bytes per page (multiple of 16). Runs on the current stream.
 void pagecopy(int64_t src_ptr, int64_t dst_ptr, torch::Tensor sp, torch::Tensor dp, int64_t page_bytes) {
@@ -87,3 +93,4 @@ void pagecopy(int64_t src_ptr, int64_t dst_ptr, torch::Tensor sp, torch::Tensor 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pagecopy", &pagecopy, "copy whole pages src_ptr[sp] -> dst_ptr[dp] (page_bytes each) on the current stream");
 }
+#endif  // FPR_PURE_CABI

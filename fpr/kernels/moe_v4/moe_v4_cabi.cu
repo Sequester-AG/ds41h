@@ -7,18 +7,33 @@
 // moe_v4_gemm1r / gemm2r: the served gemm1r / gemm2r statements (Args<MODE> fields, the same tmap2d tensor maps) and
 // launch<MODE>'s launch (grid, block 32 + 32 NCW, Lay<MODE>::SMEM, the MS4_PDL launch form) on Args.stream; the smem
 // attribute and the SM count come from moe_v4.init (served: set on the first launch / first call).
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 
 #include <atomic>
 
 #include "fpr_cabi.h"
 #include "moe_v4_cabi.h"
 
+#ifndef FPR_PURE_CABI
 #pragma push_macro("PYBIND11_MODULE")
 #undef PYBIND11_MODULE
 #define PYBIND11_MODULE(name, variable) static void v4_bind(pybind11::module_& variable)
+#endif  // FPR_PURE_CABI
 #include "moe_v4.cu"
+#ifndef FPR_PURE_CABI
 #pragma pop_macro("PYBIND11_MODULE")
+#endif  // FPR_PURE_CABI
 
 #if __has_include("moe_v4c_md5.h")
 #include "moe_v4c_md5.h"   // written by v4_cabi.py into the build dir: md5 of the sources of this build
@@ -164,15 +179,20 @@ __attribute__((visibility("default"))) const FprExtTable* fpr_moe_v4_table(void)
 
 // ---- pybind: thin callers of the same C functions
 namespace {
+#ifndef FPR_PURE_CABI
 cudaStream_t cur_stream(const torch::Tensor& t) { return at::cuda::getCurrentCUDAStream(t.get_device()).stream(); }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void py_init(int64_t device) {
   MoeV4InitArgs a{};
   a.device = int32_t(device);
   const int rc = moe_v4_init(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4.init: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void py_gemm1r(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tensor tiles, torch::Tensor counts, torch::Tensor img,
                torch::Tensor himg, int64_t grid) {
   TORCH_CHECK(w13.size(1) == 1152 && w13.size(2) == D / 2 && s13.size(2) == D / 32, "gemm1r: raw w13 / s13 shapes");
@@ -184,7 +204,9 @@ void py_gemm1r(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::T
   const int rc = moe_v4_gemm1r(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4.gemm1r: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void py_gemm2r(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor tiles, torch::Tensor counts, torch::Tensor himg,
                torch::Tensor yout, int64_t grid) {
   TORCH_CHECK(w2.size(1) == D && w2.size(2) == IR / 2 && s2.size(2) == IR / 32, "gemm2r: raw w2 / s2 shapes");
@@ -204,7 +226,9 @@ void py_swiglu(torch::Tensor gu, torch::Tensor h) {
   const int rc = moe_v4_swiglu(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4.swiglu: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void py_prepr6(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::Tensor img, torch::Tensor ptok, torch::Tensor inv,
                int64_t sms) {
   TORCH_CHECK(x.size(1) == D && ptok.numel() >= x.size(0) && inv.numel() >= x.size(0), "prepr6: shapes");
@@ -215,7 +239,9 @@ void py_prepr6(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::
   const int rc = moe_v4_prepr6(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4.prepr6: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void py_combine(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, torch::Tensor out) {
   MoeV4CombineArgs a{};
   a.call.stream = cur_stream(out), a.call.device = int(out.get_device());
@@ -224,8 +250,10 @@ void py_combine(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, torch:
   const int rc = moe_v4_combine(&a);
   TORCH_CHECK(rc == FPR_OK, "moe_v4.combine: error ", rc);
 }
+#endif  // FPR_PURE_CABI
 }  // namespace
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   v4_bind(m);   // moe_v4.cu's module body (the served bindings)
   m.def("cabi_swiglu", &py_swiglu, "moe_v4.swiglu through the C ABI");
@@ -239,3 +267,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                                 int64_t(sizeof(MoeV4SwigluArgs)), int64_t(sizeof(MoeV4Prepr6Args)), int64_t(sizeof(MoeV4CombineArgs))};
   });
 }
+#endif  // FPR_PURE_CABI

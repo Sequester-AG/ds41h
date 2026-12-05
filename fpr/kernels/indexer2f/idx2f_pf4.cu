@@ -16,12 +16,25 @@
 // q [B, 4, 32, 128] e4m3; kv [pages, P, 1, 132] u8 (P = 64 ratio 1, 32 ratio 2); weights [4B, 32] f32; ctx [4B] i32;
 // block_table [B, *] i32 (the members of a group share their sequence's pages: the group's first row is read);
 // gstart [G + 1] i32 (group g = pseudo-requests gstart[g] .. gstart[g + 1] - 1, at most 4); out [4B, >= max ctx] f32.
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 #include <cuda.h>
 #include <cudaTypedefs.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#endif  // FPR_PURE_CABI
 
 #include <cutlass/arch/barrier.h>
 #include <cutlass/arch/reg_reconfig.h>
@@ -363,8 +376,12 @@ PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
   static PFN_cuTensorMapEncodeTiled_v12000 fn = [] {
     void* ptr = nullptr;
     cudaDriverEntryPointQueryResult q{};
-    TORCH_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000, cudaEnableDefault, &q) == cudaSuccess && ptr,
-                "cuTensorMapEncodeTiled not available");
+    cudaError_t ce = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000, cudaEnableDefault, &q);
+#ifndef FPR_PURE_CABI
+    TORCH_CHECK(ce == cudaSuccess && ptr, "cuTensorMapEncodeTiled not available");
+#else
+    if (ce != cudaSuccess || !ptr) { std::fprintf(stderr, "cuTensorMapEncodeTiled not available\n"); std::abort(); }
+#endif
     return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(ptr);
   }();
   return fn;
@@ -440,6 +457,7 @@ RunRes run(const FprIdx2fPf4LogitsPrefillArgs& c, bool lazy) {
   }
 }
 
+#ifndef FPR_PURE_CABI
 void logits_prefill(at::Tensor q, at::Tensor kv, at::Tensor weights, at::Tensor ctx, at::Tensor block_table, at::Tensor gstart,
                     at::Tensor out, int64_t abl) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kFloat8_e4m3fn && q.dim() == 4 && q.is_contiguous() && q.size(1) == NN &&
@@ -491,6 +509,7 @@ void logits_prefill(at::Tensor q, at::Tensor kv, at::Tensor weights, at::Tensor 
     default: C10_CUDA_CHECK(static_cast<cudaError_t>(r.detail));
   }
 }
+#endif  // FPR_PURE_CABI
 
 // ---- C ABI entries
 int c_init(const void* p) {
@@ -552,7 +571,9 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_idx2f_p
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("logits_prefill", &idx2f_pf4::logits_prefill,
         "dense index logits with key tiles shared by groups of <= 4 pseudo-requests of one sequence (= DeepGEMM arithmetic)");
 }
+#endif  // FPR_PURE_CABI

@@ -21,9 +21,14 @@
 //   Exchange buffers are double-buffered by launch parity (from the barrier counter); CTA 0 resets the other parity at start.
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#include <cstdint>
+#endif
 
 namespace dt {
 constexpr int K = 5120, RW = 256, G = 132, THR = 256, NW = THR / 32;
@@ -623,6 +628,7 @@ static int dtail_core(const FprDtailArgs* p) {   // "dtail.dtail"
   }
 }
 
+#ifndef FPR_PURE_CABI
 void dtail(torch::Tensor hd, torch::Tensor wq, torch::Tensor ws, torch::Tensor w2, torch::Tensor w1, torch::Tensor bias0,
            torch::Tensor noise, torch::Tensor idx, torch::Tensor temp, torch::Tensor cache, torch::Tensor tokens,
            torch::Tensor tlogit, torch::Tensor lse, int64_t sink, int64_t vstart, torch::Tensor base_out, torch::Tensor part,
@@ -668,6 +674,7 @@ void dtail(torch::Tensor hd, torch::Tensor wq, torch::Tensor ws, torch::Tensor w
   FPR_CABI_RECORD("dtail.dtail", ca);
   TORCH_CHECK(dtail_core(&ca) == FPR_OK, "dtail: launch error");
 }
+#endif  // FPR_PURE_CABI
 
 extern "C" {
 static int c_dtail(const void* a) { return dtail_core((const FprDtailArgs*)a); }
@@ -676,4 +683,6 @@ static const FprExtTable k_dtail_table = {FPR_CABI_VERSION, "dtail", "", 1, k_dt
 __attribute__((visibility("default"))) const FprExtTable* fpr_dtail_table(void) { return &k_dtail_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("dtail", &dtail); }
+#endif  // FPR_PURE_CABI

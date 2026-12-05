@@ -11,7 +11,9 @@
 // earlier kernels may be launched this way.
 #pragma once
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAException.h>
+#endif
 #include <cstdlib>
 
 namespace pdl2 {
@@ -41,6 +43,10 @@ inline void launch(void (*k)(KArgs...), dim3 grid, dim3 block, size_t smem, cuda
   at[0].val.programmaticStreamSerializationAllowed = on() ? 1 : 0;
   cfg.attrs = at;
   cfg.numAttrs = 1;
+#ifndef FPR_PURE_CABI
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, static_cast<KArgs>(args)...));
+#else
+  (void)cudaLaunchKernelEx(&cfg, k, static_cast<KArgs>(args)...);
+#endif
 }
 }  // namespace pdl2

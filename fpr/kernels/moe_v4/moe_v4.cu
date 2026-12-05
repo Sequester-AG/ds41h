@@ -11,11 +11,24 @@
 //    t = (kk & 7) >> 1, e = kk & 1): the token images (k_gather) and GEMM1's H image are written in that order;
 //  * raw scale bytes biased in-kernel ((s - 106) << 2 per byte, 2 ops per 4 scales) for the f16 multiplier 2^(s-121).
 // Numerics as v3 (exact products, fp32 accumulation, routing weight before w2, bf16 per-slot outputs + fixed-order combine).
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#endif  // FPR_PURE_CABI
 
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -2017,6 +2030,7 @@ __global__ void k_combine(const __nv_bfloat16* __restrict__ Y, const int* __rest
 using namespace msr;
 static int g_sms = 0;
 
+#ifndef FPR_PURE_CABI
 void route(torch::Tensor ids, torch::Tensor w, int64_t T, torch::Tensor ecs, torch::Tensor t1, torch::Tensor t2,
            torch::Tensor counts, torch::Tensor slotmap, torch::Tensor rts, int64_t grid, torch::Tensor inv) {
   TORCH_CHECK(T * 6 <= RT_MAXP, "route: T too large");
@@ -2043,7 +2057,9 @@ void swiglu(torch::Tensor gu, torch::Tensor h) {
   TORCH_CHECK(I % 8 == 0 && gu.size(1) == 2 * I, "swiglu shapes");
   k_swiglu<<<(unsigned)h.size(0), I / 8, 0, stream>>>((const __nv_bfloat16*)gu.data_ptr(), (__nv_bfloat16*)h.data_ptr(), I);
 }
+#endif  // FPR_PURE_CABI
 int64_t route_scratch_ints() { return RS_INTS; }
+#ifndef FPR_PURE_CABI
 void router_top(torch::Tensor logits, torch::Tensor bias, torch::Tensor ids, torch::Tensor wts, double route_scale) {
   auto stream = at::cuda::getCurrentCUDAStream();
   const int T = (int)logits.size(0);
@@ -2051,8 +2067,10 @@ void router_top(torch::Tensor logits, torch::Tensor bias, torch::Tensor ids, tor
   k_router_top<<<(T + MSR_RT_W - 1) / MSR_RT_W, 32 * MSR_RT_W, 0, stream>>>(logits.data_ptr<float>(), bias.data_ptr<float>(), T, ids.data_ptr<int>(),
                                                 wts.data_ptr<float>(), (float)route_scale);
 }
+#endif  // FPR_PURE_CABI
 
 // router_top + the SP all-gather row in one kernel: row [T, 64] uint8 (6 int32 ids, -1 for rows >= nvalid; 6 fp32 weights)
+#ifndef FPR_PURE_CABI
 void router_top_pack(torch::Tensor logits, torch::Tensor bias, torch::Tensor ids, torch::Tensor wts, double route_scale,
                      torch::Tensor row, int64_t nvalid) {
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -2062,8 +2080,10 @@ void router_top_pack(torch::Tensor logits, torch::Tensor bias, torch::Tensor ids
                                                 wts.data_ptr<float>(), (float)route_scale,
                                                 (unsigned char*)row.data_ptr(), (int)nvalid);
 }
+#endif  // FPR_PURE_CABI
 
 // router_top_pack + the prescale exponent of each row (int32 [T], from mhc boundary2) into the row's bytes 48..51
+#ifndef FPR_PURE_CABI
 void router_top_pack2(torch::Tensor logits, torch::Tensor bias, torch::Tensor ids, torch::Tensor wts, double route_scale,
                       torch::Tensor row, int64_t nvalid, torch::Tensor ptok) {
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -2073,7 +2093,9 @@ void router_top_pack2(torch::Tensor logits, torch::Tensor bias, torch::Tensor id
                                                 wts.data_ptr<float>(), (float)route_scale,
                                                 (unsigned char*)row.data_ptr(), (int)nvalid, ptok.data_ptr<int>());
 }
+#endif  // FPR_PURE_CABI
 // prepr without k_prescale: the exponents come with the all-gathered routing rows (rows [T, 64] uint8, int32 at byte 48)
+#ifndef FPR_PURE_CABI
 void prepr2(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, int64_t max_ec, torch::Tensor img, torch::Tensor rows) {
   auto stream = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(rows.numel() >= x.size(0) * 64, "prepr2: routing rows [T, 64]");
@@ -2081,7 +2103,9 @@ void prepr2(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, int64_t ma
                                                            (const int*)rows.data_ptr() + 12, (char*)img.data_ptr(),
                                                            counts.data_ptr<int>(), 16);
 }
+#endif  // FPR_PURE_CABI
 // prepr2 by the persistent k_gather5 (route2's EC numbering; same image bytes / ec.inv as prepr2)
+#ifndef FPR_PURE_CABI
 void prepr5(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::Tensor img, torch::Tensor rows, int64_t sms) {
   auto stream = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(rows.numel() >= x.size(0) * 64, "prepr5: routing rows [T, 64]");
@@ -2089,8 +2113,10 @@ void prepr5(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::Ten
                                                            (const int*)rows.data_ptr() + 12, (char*)img.data_ptr(),
                                                            counts.data_ptr<int>(), 16);
 }
+#endif  // FPR_PURE_CABI
 // prepr6 (moe_v4): prepr's outputs (ptok, inv, image bytes, ec.inv) by k_prescale2 + the persistent k_gather5 (route2's
 // EC numbering), for callers without the routing-row exponent (the drafter)
+#ifndef FPR_PURE_CABI
 void prepr6(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::Tensor img, torch::Tensor ptok, torch::Tensor inv,
             int64_t sms) {
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -2124,13 +2150,17 @@ void prepr(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, int64_t max
     k_gather<<<dim3((unsigned)max_ec, 8), 640, 0, stream>>>((const __nv_bfloat16*)x.data_ptr(), (EC*)ecs.data_ptr(),
                                                             ptok.data_ptr<int>(), (char*)img.data_ptr(), counts.data_ptr<int>());
 }
+#endif  // FPR_PURE_CABI
 static PFN_cuTensorMapEncodeTiled_v12000 tmap_encode() {
   static PFN_cuTensorMapEncodeTiled_v12000 fn = nullptr;
   if (!fn) {
     cudaDriverEntryPointQueryResult q;
-    TORCH_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", (void**)&fn, 12000, cudaEnableDefault, &q) ==
-                        cudaSuccess && fn,
-                "cuTensorMapEncodeTiled not available");
+    cudaError_t ce = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", (void**)&fn, 12000, cudaEnableDefault, &q);
+#ifndef FPR_PURE_CABI
+    TORCH_CHECK(ce == cudaSuccess && fn, "cuTensorMapEncodeTiled not available");
+#else
+    if (ce != cudaSuccess || !fn) { std::fprintf(stderr, "cuTensorMapEncodeTiled not available\n"); std::abort(); }
+#endif
   }
   return fn;
 }
@@ -2142,10 +2172,15 @@ static CUtensorMap tmap2d(void* base, CUtensorMapDataType ty, int esz, uint64_t 
   cuuint32_t box[2] = {box0, box1}, es[2] = {1, 1};
   CUresult r = tmap_encode()(&m, ty, 2, base, dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, sw,
                              CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+#ifndef FPR_PURE_CABI
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
+#else
+  if (r != CUDA_SUCCESS) { std::fprintf(stderr, "cuTensorMapEncodeTiled failed: %d\n", (int)r); std::abort(); }
+#endif
   return m;
 }
 // w13 as [rows][20 chunks][128 B] with dims ordered (byte, row, chunk): a box (128, 8, 20) lands as [chunk][row][128 B]
+#ifndef FPR_PURE_CABI
 static CUtensorMap tmap_rows3d(void* base, uint64_t rows) {
   CUtensorMap m;
   cuuint64_t dims[3] = {128, (cuuint64_t)rows, 20};
@@ -2184,7 +2219,9 @@ static void launch(Args<MODE>& a, int64_t grid) {
   }
   k_gemm<MODE><<<grid > 0 ? (int)grid : g_sms, 32 + 32 * NCW, Lay<MODE>::SMEM, stream>>>(a);
 }
+#endif  // FPR_PURE_CABI
 // raw w13 [E, 2I, H/2], s13 [E, 2I, H/32] (uint8), counts[1] = GEMM1 tiles
+#ifndef FPR_PURE_CABI
 void gemm1r(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tensor tiles, torch::Tensor counts,
             torch::Tensor img, torch::Tensor himg, int64_t grid) {
   TORCH_CHECK(w13.size(1) == 1152 && w13.size(2) == D / 2 && s13.size(2) == D / 32, "gemm1r: raw w13 / s13 shapes");
@@ -2200,8 +2237,10 @@ void gemm1r(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tens
   a.tms2 = tmap2d(s13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, 128, CU_TENSOR_MAP_SWIZZLE_NONE);
   launch<1>(a, grid);
 }
+#endif  // FPR_PURE_CABI
 // gemm1r with GEMM1 split-K for n_pad-8 tiles (see Args::g1part): part fp32 scratch (>= tiles x ks x 4 KB used, e.g. the
 // bucket's GEMM2 output Y, which GEMM2 overwrites afterwards), tick int32 zeros [>= tiles] (left zeroed), ks in {2, 5, 10}
+#ifndef FPR_PURE_CABI
 void gemm1rk(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tensor tiles, torch::Tensor counts,
              torch::Tensor img, torch::Tensor himg, int64_t grid, torch::Tensor part, torch::Tensor tick, int64_t ks) {
   TORCH_CHECK(w13.size(1) == 1152 && w13.size(2) == D / 2 && s13.size(2) == D / 32, "gemm1rk: raw w13 / s13 shapes");
@@ -2224,7 +2263,9 @@ void gemm1rk(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Ten
   a.g1maxt = (int)std::min<int64_t>(tick.numel(), (int64_t)part.nbytes() / (ks * 256 * 16));
   launch<1>(a, grid);
 }
+#endif  // FPR_PURE_CABI
 // gemm1r with skip8 = 1: the tile stream leaves the n_pad-8 tiles to gemm1r8
+#ifndef FPR_PURE_CABI
 void gemm1rs(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tensor tiles, torch::Tensor counts,
              torch::Tensor img, torch::Tensor himg, int64_t grid, int64_t skip8) {
   TORCH_CHECK(w13.size(1) == 1152 && w13.size(2) == D / 2 && s13.size(2) == D / 32, "gemm1rs: raw w13 / s13 shapes");
@@ -2241,7 +2282,9 @@ void gemm1rs(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Ten
   a.tms2 = tmap2d(s13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, 128, CU_TENSOR_MAP_SWIZZLE_NONE);
   launch<1>(a, grid);
 }
+#endif  // FPR_PURE_CABI
 // row-stream GEMM1 of the n_pad-8 ECs: ec8 / counts[6] from route2x; same H image as gemm1r
+#ifndef FPR_PURE_CABI
 void gemm1r8(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tensor ec8, torch::Tensor counts,
              torch::Tensor img, torch::Tensor himg, int64_t grid) {
   TORCH_CHECK(w13.size(1) == 1152 && w13.size(2) == D / 2 && s13.size(2) == D / 32, "gemm1r8: raw w13 / s13 shapes");
@@ -2263,7 +2306,9 @@ void gemm1r8(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Ten
   }
   k_gemm1r8<MSR_R8NW, MSR_R8S><<<grid > 0 ? (int)grid : g_sms, 32 + 32 * MSR_R8NW, SM8, stream>>>(a);
 }
+#endif  // FPR_PURE_CABI
 // raw w2 [E, H, I/2], s2 [E, H, I/32] (uint8), counts[2] = GEMM2 tiles; yout bf16 [slots][H]
+#ifndef FPR_PURE_CABI
 void gemm2r(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor tiles, torch::Tensor counts,
             torch::Tensor himg, torch::Tensor yout, int64_t grid) {
   TORCH_CHECK(w2.size(1) == D && w2.size(2) == IR / 2 && s2.size(2) == IR / 32, "gemm2r: raw w2 / s2 shapes");
@@ -2295,7 +2340,9 @@ void gemm2rs(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tenso
                   CU_TENSOR_MAP_SWIZZLE_NONE);
   launch<2>(a, grid);
 }
+#endif  // FPR_PURE_CABI
 // row-stream GEMM2 of the n_pad-8 ECs (ec8 / counts[6] from route2x); same Y as gemm2r
+#ifndef FPR_PURE_CABI
 void gemm2r8(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor ec8, torch::Tensor counts,
              torch::Tensor himg, torch::Tensor yout, int64_t grid) {
   TORCH_CHECK(w2.size(1) == D && w2.size(2) == IR / 2 && s2.size(2) == IR / 32, "gemm2r8: raw w2 / s2 shapes");
@@ -2321,11 +2368,13 @@ void combine(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, torch::Te
                                                           sh.numel() ? (const __nv_bfloat16*)sh.data_ptr() : nullptr,
                                                           (__nv_bfloat16*)out.data_ptr());
 }
+#endif  // FPR_PURE_CABI
 int64_t route_max_ec() { return RT_MAXEC; }
 int64_t gemm_ctas() { return MS3_CTAS; }
 
 int64_t smem_bytes(int64_t mode) { return mode == 1 ? Lay<1>::SMEM : Lay<2>::SMEM; }
 // fused GEMM1 -> GEMM2 (MS4_FUSE builds): the arguments of gemm1r + gemm2r; sync = int32 scratch >= max_ec + 1 (zeroed here)
+#ifndef FPR_PURE_CABI
 void gemm12(torch::Tensor w13, torch::Tensor s13, torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor t1,
             torch::Tensor t2, torch::Tensor counts, torch::Tensor img, torch::Tensor himg, torch::Tensor yout,
             torch::Tensor sync) {
@@ -2372,8 +2421,10 @@ torch::Tensor trace_get(int64_t mode) {  // [TRACE_MAX, 8] int64 of the last k_g
                        sizeof(unsigned long long) * TRACE_MAX * 8 * (mode - 1));
   return out;
 }
+#endif  // FPR_PURE_CABI
 int64_t trace_on() { return MS4_TRACE; }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route", &route);
   m.def("route_scratch_ints", &route_scratch_ints);
@@ -2399,3 +2450,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm12", &gemm12);
   m.def("trace_on", &trace_on);
 }
+#endif  // FPR_PURE_CABI

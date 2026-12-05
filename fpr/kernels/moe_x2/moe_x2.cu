@@ -10,14 +10,27 @@
 //    per token); every k32 block is a fresh accumulator folded into the fp32 sum with its block scales (FFMA), so the
 //    accumulation is fp32 (the tensor core sums 32 products at a time).
 // The rest is moe_x verbatim (persistent CTAs, in-kernel plan, heaviest-first atomic queue, epilogues, GEMM2).
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <mutex>
+#include <string>
+#endif  // FPR_PURE_CABI
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#endif  // FPR_PURE_CABI
 
 #include <vector>
 
@@ -1958,9 +1971,12 @@ static PFN_cuTensorMapEncodeTiled_v12000 tmap_encode() {
   static PFN_cuTensorMapEncodeTiled_v12000 fn = nullptr;
   if (!fn) {
     cudaDriverEntryPointQueryResult q;
-    TORCH_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", (void**)&fn, 12000, cudaEnableDefault, &q) ==
-                        cudaSuccess && fn,
-                "cuTensorMapEncodeTiled not available");
+    cudaError_t ce = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", (void**)&fn, 12000, cudaEnableDefault, &q);
+#ifndef FPR_PURE_CABI
+    TORCH_CHECK(ce == cudaSuccess && fn, "cuTensorMapEncodeTiled not available");
+#else
+    if (ce != cudaSuccess || !fn) { std::fprintf(stderr, "cuTensorMapEncodeTiled not available\n"); std::abort(); }
+#endif
   }
   return fn;
 }
@@ -1978,9 +1994,14 @@ static CUtensorMap tmap2d(const void* base, CUtensorMapDataType ty, int esz, uin
   cuuint32_t box[2] = {box0, box1}, es[2] = {1, 1};
   CUresult r = tmap_encode()(&m, ty, 2, const_cast<void*>(base), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, sw,
                              l2p_of(l2p), CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+#ifndef FPR_PURE_CABI
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
+#else
+  if (r != CUDA_SUCCESS) { std::fprintf(stderr, "cuTensorMapEncodeTiled failed: %d\n", (int)r); std::abort(); }
+#endif
   return m;
 }
+#ifndef FPR_PURE_CABI
 template <int MODE>
 static void launch(const Args<MODE>& a, int64_t grid, int dev) {
   static bool attr_dev[64] = {};
@@ -2007,8 +2028,10 @@ static void launch(const Args<MODE>& a, int64_t grid, int dev) {
   k_mx<MODE><<<grid > 0 ? (int)grid : sms, 32 * Cfg<MODE>::NCW + Cfg<MODE>::PTH, Lay<MODE>::SMEM, at::cuda::getCurrentCUDAStream()>>>(a);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 // raw w13 [E, 1152, 2560] / s13 [E, 1152, 160] uint8; ecs / counts from route2r; img from gather6; himg = GEMM1 output
 // (H image, moe_v4 layout); ctr int32 [>= 2] zeros (queue counters, left zeroed)
+#ifndef FPR_PURE_CABI
 void gemm1(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tensor counts, torch::Tensor img, torch::Tensor himg,
            torch::Tensor ctr, torch::Tensor asc, torch::Tensor hsc, int64_t grid, c10::optional<torch::Tensor> prof) {
   TORCH_CHECK(w13.size(1) == 1152 && w13.size(2) == D / 2 && s13.size(2) == D / 32, "moe_x gemm1: raw w13 / s13 shapes");
@@ -2028,7 +2051,9 @@ void gemm1(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tenso
   a.tms = tmap2d(s13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, C::BR, CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_S);
   launch<1>(a, grid, w13.get_device());
 }
+#endif  // FPR_PURE_CABI
 // raw w2 [E, 5120, 288] / s2 [E, 5120, 18] uint8; himg = GEMM1's H image; yout bf16 [slots, 5120]; ctr as gemm1
+#ifndef FPR_PURE_CABI
 void gemm2(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor counts, torch::Tensor himg, torch::Tensor yout,
            torch::Tensor ctr, torch::Tensor hsc, int64_t grid) {
   TORCH_CHECK(w2.size(1) == D && w2.size(2) == IR / 2 && s2.size(2) == IR / 32, "moe_x gemm2: raw w2 / s2 shapes");
@@ -2045,8 +2070,10 @@ void gemm2(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor 
                  CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_W2);
   launch<2>(a, grid, w2.get_device());
 }
+#endif  // FPR_PURE_CABI
 
 // in place: raw checkpoint expert bytes <-> pre-placed (inverse=1 restores raw); any uint8 tensor, numel % 16 == 0
+#ifndef FPR_PURE_CABI
 void preplace(torch::Tensor w, int64_t inverse) {
   TORCH_CHECK(w.scalar_type() == torch::kUInt8 && w.is_contiguous() && w.numel() % 16 == 0 &&
                   ((uintptr_t)w.data_ptr() % 16) == 0, "preplace: contiguous uint8, numel % 16 == 0");
@@ -2054,7 +2081,9 @@ void preplace(torch::Tensor w, int64_t inverse) {
   k_preplace<<<1024, 256, 0, at::cuda::getCurrentCUDAStream()>>>((uint4*)w.data_ptr(), w.numel() / 16, (int)inverse);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 // W4A8 token image: x bf16 [T, 5120]; ecs / counts from route2r; img8 >= slots x 5120 B; asc float >= slots x 160 (X2_ASC=1)
+#ifndef FPR_PURE_CABI
 void gather_w8(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::Tensor img8, torch::Tensor asc, int64_t grid) {
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && x.size(1) == D && x.stride(0) == D, "gather_w8: x [T, 5120] bf16");
   const c10::cuda::CUDAGuard dg(x.device());
@@ -2079,7 +2108,9 @@ void gather_w8(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::
       X2_ASC ? asc.data_ptr<float>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 // R7: split 2-stage gather_w8 so quant_tok can overlap route2r on a side stream (100% bit-exact)
+#ifndef FPR_PURE_CABI
 void quant_tok(torch::Tensor x, torch::Tensor img8) {
   TORCH_CHECK(!X2_ASC && x.scalar_type() == torch::kBFloat16 && x.size(1) == D && x.stride(0) == D, "quant_tok: x [T, 5120] bf16");
   const c10::cuda::CUDAGuard dg(x.device());
@@ -2108,6 +2139,7 @@ void gather_q8(torch::Tensor ecs, torch::Tensor counts, torch::Tensor img8, int6
       qtok, stok, (EC*)ecs.data_ptr(), counts.data_ptr<int>(), (char*)img8.data_ptr());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif  // FPR_PURE_CABI
 std::vector<int64_t> config() {  // NWG1, NWG2, stages1, stages2, SMEM1, SMEM2, STAGE1, STAGE2, threads1, threads2
   return {Cfg<1>::NWG, MX_NWG2, Lay<1>::SS, Lay<2>::SS, Lay<1>::SMEM, Lay<2>::SMEM, Cfg<1>::STAGE, Cfg<2>::STAGE,
           32 * Cfg<1>::NCW + Cfg<1>::PTH, 32 * Cfg<2>::NCW + Cfg<2>::PTH, X2_PRE, X2_W8, X2_ASC, X2_W8G2};
@@ -2204,6 +2236,7 @@ static const FprExtTable k_moe_x2_table = {FPR_CABI_VERSION, "moe_x2", "", 2, k_
 __attribute__((visibility("default"))) const FprExtTable* fpr_moe_x2_table(void) { return &k_moe_x2_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm1", &gemm1, py::arg("w13"), py::arg("s13"), py::arg("ecs"), py::arg("counts"), py::arg("img"), py::arg("himg"),
         py::arg("ctr"), py::arg("asc"), py::arg("hsc"), py::arg("grid"), py::arg("prof") = py::none());
@@ -2214,3 +2247,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("quant_tok", &quant_tok);
   m.def("gather_q8", &gather_q8);
 }
+#endif  // FPR_PURE_CABI

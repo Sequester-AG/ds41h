@@ -4,10 +4,16 @@
 // as kernels/head/vendor/dense.cu's norm_rope_kernel (norm_rope_row) followed by rope_q_insert_kernel's insert part.
 // rope_q_insert's in-place RoPE of the q rows is skipped: the context path passes the drafter's dq rows, which are all
 // zeros and stay zeros (RoPE of 0 is 0). Bitwise equal to the 3 x (norm_rope + rope_q_insert) launches it replaces.
+#ifndef FPR_PURE_CABI
 #include <c10/cuda/CUDAStream.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#endif
 
 #include <cstdint>
 
@@ -128,6 +134,7 @@ static int norm_insert3_core(const FprCtx3NormInsert3Args* p) {   // "ctx3.norm_
   }
 }
 
+#ifndef FPR_PURE_CABI
 // kv3 [R, 3 x 512] (row stride any, column stride 1); w / out / cache: 3 each; pos / slot int64 [R]
 void norm_insert3(torch::Tensor kv3, std::vector<torch::Tensor> w, std::vector<torch::Tensor> out, torch::Tensor pos,
                   torch::Tensor cos_sin, torch::Tensor slot, std::vector<torch::Tensor> cache, int64_t page_stride,
@@ -159,6 +166,7 @@ void norm_insert3(torch::Tensor kv3, std::vector<torch::Tensor> w, std::vector<t
   FPR_CABI_RECORD("ctx3.norm_insert3", ca);
   TORCH_CHECK(norm_insert3_core(&ca) == FPR_OK, "ctx3: launch error");
 }
+#endif  // FPR_PURE_CABI
 
 extern "C" {
 static int c_norm_insert3(const void* a) { return norm_insert3_core((const FprCtx3NormInsert3Args*)a); }
@@ -168,6 +176,8 @@ static const FprExtTable k_ctx3_table = {FPR_CABI_VERSION, "ctx3", "", 1, k_ctx3
 __attribute__((visibility("default"))) const FprExtTable* fpr_ctx3_table(void) { return &k_ctx3_table; }
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("norm_insert3", &norm_insert3, "ctx3: the 3 drafter blocks' context KV norm_rope + window-record insert, one launch");
 }
+#endif  // FPR_PURE_CABI

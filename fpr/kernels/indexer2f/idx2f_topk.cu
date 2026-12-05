@@ -21,9 +21,18 @@
 //   first digit falls into a handful of bins and plain atomics serialized 32-way (v1: 35-61 us per layer, here the goal is
 //   the read of the block maxima).
 // Deterministic, no allocation, no host sync (CUDA-graph safe).
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <mutex>
+#endif  // FPR_PURE_CABI
 
 #include <cub/block/block_scan.cuh>
 
@@ -484,9 +493,11 @@ __global__ void __launch_bounds__(kPrepT, 1) prep2_kernel(const int* __restrict_
 // C ABI: the launches are run_* functions on
 // plain argument structs and an explicit stream, used by the pybind functions (checks / messages / CUDAGuard / lazy SMEM
 // attributes unchanged) and by the C entries of fpr_idx2f_topk_table(). Kernels unchanged.
+#ifndef FPR_PURE_CABI
 void check_rows(const at::Tensor& t, const char* name, at::ScalarType st) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == st && t.dim() == 2 && t.stride(1) == 1, name, ": 2-D CUDA, stride(1) 1");
 }
+#endif  // FPR_PURE_CABI
 
 // per (kernel, device): the dynamic SMEM attribute is set (pybind: on first use, as the old statics; C ABI: init)
 template <int K>
@@ -607,6 +618,7 @@ int c_prep2(const void* p) {
   return rc_of(run_prep2(a, false));
 }
 
+#ifndef FPR_PURE_CABI
 FprCall call_of(const at::Tensor& t) {
   FprCall c;
   c.stream = at::cuda::getCurrentCUDAStream();
@@ -614,8 +626,10 @@ FprCall call_of(const at::Tensor& t) {
   c.rank = 0;
   return c;
 }
+#endif  // FPR_PURE_CABI
 
 // ---- pybind (signatures, checks, messages and behaviour unchanged)
+#ifndef FPR_PURE_CABI
 void block_max(at::Tensor logits, at::Tensor lens, at::Tensor out, int64_t max_len) {
   check_rows(logits, "logits", at::kFloat);
   check_rows(out, "out", at::kFloat);
@@ -639,7 +653,9 @@ void block_max(at::Tensor logits, at::Tensor lens, at::Tensor out, int64_t max_l
   a.max_len = max_len;
   C10_CUDA_CHECK(run_block_max(a));
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void topk(at::Tensor logits, at::Tensor lens, at::Tensor bmax, int64_t k, at::Tensor out, std::optional<at::Tensor> cblk,
           at::Tensor slow, int64_t stop) {
   check_rows(logits, "logits", at::kFloat);
@@ -673,7 +689,9 @@ void topk(at::Tensor logits, at::Tensor lens, at::Tensor bmax, int64_t k, at::Te
   a.rows = rows;
   C10_CUDA_CHECK(run_topk(a, true));
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void select_blocks(at::Tensor bmax, at::Tensor nb_lens, int64_t k, at::Tensor out) {
   check_rows(bmax, "bmax", at::kFloat);
   check_rows(out, "out", at::kInt);
@@ -696,7 +714,9 @@ void select_blocks(at::Tensor bmax, at::Tensor nb_lens, int64_t k, at::Tensor ou
   a.rows = rows;
   C10_CUDA_CHECK(run_select_blocks(a, true));
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 void prep2(at::Tensor cand, at::Tensor lens, at::Tensor ublk, at::Tensor uslot, at::Tensor nunion, at::Tensor clen,
            std::optional<at::Tensor> block_table, std::optional<at::Tensor> upk) {
   check_rows(cand, "cand", at::kInt);
@@ -732,6 +752,7 @@ void prep2(at::Tensor cand, at::Tensor lens, at::Tensor ublk, at::Tensor uslot, 
   a.upk = upk ? upk->data_ptr<int>() : nullptr;
   C10_CUDA_CHECK(run_prep2(a, true));
 }
+#endif  // FPR_PURE_CABI
 
 }  // namespace idx2f_topk
 
@@ -748,9 +769,11 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_idx2f_t
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("block_max", &idx2f_topk::block_max, "8-position block key-max of logits rows (stock select's block score)");
   m.def("topk", &idx2f_topk::topk, "exact top-K via the block-max threshold (key desc, lowest position on ties), ascending");
   m.def("select_blocks", &idx2f_topk::select_blocks, "layer-20 candidate blocks from the block maxima (stock select's set)");
   m.def("prep2", &idx2f_topk::prep2, "consumer union / compaction from ascending candidate lists (no atomics)");
 }
+#endif  // FPR_PURE_CABI

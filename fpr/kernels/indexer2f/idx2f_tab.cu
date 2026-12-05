@@ -14,9 +14,18 @@
 //   ps [n] paged slot (page * 64 + pos % 64, -1 = no write) | seqslot [n] | sslot [S] state slot | row0 [S] |
 //   nrows [S] | pr0 [S + 1] first pseudo-request of each sequence | crow [S + 1] rows before each sequence (seq order) |
 //   uk [U] delta's sequence | us [U] first block | ul [U] blocks | uo [U] offset into pages | pages [P]
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#else
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <mutex>
+#endif  // FPR_PURE_CABI
 #include <cuda_runtime.h>
 
 #include <mutex>
@@ -242,13 +251,16 @@ __global__ void general_kernel(Ptrs p, const int32_t* __restrict__ st, Off o, in
   for (int64_t i = threadIdx.x; i < p.ld / 4; i += blockDim.x) dst[i] = src[i];
 }
 
+#ifndef FPR_PURE_CABI
 template <typename T>
 static T* ptr(const torch::Tensor& t) {
   return t.defined() && t.numel() ? reinterpret_cast<T*>(t.data_ptr()) : nullptr;
 }
+#endif  // FPR_PURE_CABI
 
 // tensors (decode): pos, dbt, sl1, sl2, cs1, cs2, rs, valid, preq
 // tensors (general): pos, dbt, sl1, sl2, cs1, cs2, rs, valid_ir, t2r, qsl, ir2row_c, vir, vrow, row2ir, nb_lens, bt
+#ifndef FPR_PURE_CABI
 int64_t create(std::vector<torch::Tensor> t, int64_t general) {
   Ptrs p{};
   TORCH_CHECK(t[0].scalar_type() == torch::kInt64 && t[1].scalar_type() == torch::kInt32 && t[1].dim() == 2);
@@ -287,7 +299,9 @@ int64_t create(std::vector<torch::Tensor> t, int64_t general) {
   handles().push_back(h);
   return (int64_t)handles().size() - 1;
 }
+#endif  // FPR_PURE_CABI
 
+#ifndef FPR_PURE_CABI
 int64_t ring(int64_t device, int64_t k) {
   Ring r;
   r.device = (int)device;
@@ -301,6 +315,7 @@ int64_t ring(int64_t device, int64_t k) {
   rings().push_back(r);
   return (int64_t)rings().size() - 1;
 }
+#endif  // FPR_PURE_CABI
 
 // status-returning bodies shared by the pybind entries and the C ABI (idx2f_tab_cabi.h): the same
 // calls in the same order; the pybind entries pass the current stream and raise on a non-OK status
@@ -363,12 +378,15 @@ static int run_on(int64_t hid, int64_t rid, int64_t slot, const void* host, void
   return e == cudaSuccess ? FPR_OK : FPR_E_CUDA;
 }
 
+#ifndef FPR_PURE_CABI
 void wait(int64_t rid, int64_t slot) {
   const int rc = wait_on(rid, slot);
   TORCH_CHECK(rc == FPR_OK, "idx2f_tab: wait(", rid, ", ", slot, "): ", rc == FPR_E_ARG ? "no such ring slot" : "CUDA error");
 }
+#endif  // FPR_PURE_CABI
 
 // one H2D of the staging words + scatter + derive on the current stream; records the ring slot's event after them
+#ifndef FPR_PURE_CABI
 void run(int64_t hid, int64_t rid, int64_t slot, int64_t host_ptr, int64_t dev_ptr, int64_t n, int64_t S, int64_t U,
          int64_t P, int64_t B) {
   const int hdev = device_of(hid);
@@ -378,6 +396,7 @@ void run(int64_t hid, int64_t rid, int64_t slot, int64_t host_ptr, int64_t dev_p
                         P, B, at::cuda::getCurrentCUDAStream());
   TORCH_CHECK(rc == FPR_OK, "idx2f_tab: run: ", rc == FPR_E_ARG ? "bad arguments" : "CUDA error (launch / copy / event)");
 }
+#endif  // FPR_PURE_CABI
 
 // ---- C ABI (idx2f_tab_cabi.h)
 static int c_wait(const void* a_) {
@@ -393,6 +412,7 @@ static int c_run(const void* a_) {
 }
 
 // (test) the C entry from Python on an explicit stream; the caller's device
+#ifndef FPR_PURE_CABI
 void run_c(int64_t hid, int64_t rid, int64_t slot, int64_t host_ptr, int64_t dev_ptr, int64_t n, int64_t S, int64_t U,
            int64_t P, int64_t B, int64_t stream) {
   FprIdx2fTabRunArgs a{};
@@ -404,6 +424,7 @@ void run_c(int64_t hid, int64_t rid, int64_t slot, int64_t host_ptr, int64_t dev
   c10::cuda::CUDAGuard g(a.call.device);
   TORCH_CHECK(c_run(&a) == FPR_OK, "idx2f_tab: C entry run");
 }
+#endif  // FPR_PURE_CABI
 
 }  // namespace idx2f_tab
 
@@ -416,6 +437,7 @@ extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_idx2f_t
   return &t;
 }
 
+#ifndef FPR_PURE_CABI
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("create", &idx2f_tab::create);
   m.def("ring", &idx2f_tab::ring);
@@ -423,3 +445,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("run", &idx2f_tab::run);
   m.def("run_c", &idx2f_tab::run_c);   // (test: the C entry on an explicit stream)
 }
+#endif  // FPR_PURE_CABI
