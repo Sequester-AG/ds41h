@@ -23,6 +23,7 @@ add_library(fpr_pure_m1 SHARED
     deepgemm_pure.cpp
     engram_pure.cpp
     wcache_pure.cpp
+    cuda_ops_pure.cu
 )
 
 target_include_directories(fpr_pure_m1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -30,8 +31,8 @@ target_compile_options(fpr_pure_m1 PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
 )
-# IMPORTANT: Do NOT use --use_fast_math on sampler_cxx.cu so IEEE-754 logf/expf/div stay exact!
-set_source_files_properties(sampler_cxx.cu PROPERTIES
+# IMPORTANT: Do NOT use --use_fast_math on sampler_cxx.cu or cuda_ops_pure.cu so IEEE-754 math stays exact!
+set_source_files_properties(sampler_cxx.cu cuda_ops_pure.cu PROPERTIES
     COMPILE_OPTIONS "-O3;-Xcompiler=-Wall,-Wextra,-Wno-unused-parameter"
 )
 
@@ -40,6 +41,53 @@ target_link_libraries(fpr_pure_m1 PUBLIC
     CUDA::cublasLt
 )
 
+# Pure C-ABI DeepGEMM table (replaces fpr/kernels/attn_dense/dg_cabi.cpp — ZERO libtorch!)
+add_library(fpr_dg_pure SHARED dg_pure.cpp)
+target_include_directories(fpr_dg_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/mixed_cxx
+)
+target_link_libraries(fpr_dg_pure PRIVATE fpr_pure_m1 CUDA::cuda_driver)
+target_compile_options(fpr_dg_pure PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
+# Pure C-ABI FlashMLA SM90a + SMXX library (ZERO Python, ZERO libtorch!)
+set(FLASHMLA_CSRC "" CACHE PATH "Path to FlashMLA/csrc directory")
+if(FLASHMLA_CSRC AND EXISTS "${FLASHMLA_CSRC}/params.h")
+    set(FMLA_SOURCES
+        flashmla_pure.cpp
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h64.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h128.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v32_persistent_h64.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v32_persistent_h128.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/prefill/sparse/instantiations/phase1_k512.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/prefill/sparse/instantiations/phase1_k512_topklen.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/prefill/sparse/instantiations/phase1_k576.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/legacy/sm90/prefill/sparse/instantiations/phase1_k576_topklen.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/smxx/decode/combine/combine.cu"
+        "${FLASHMLA_CSRC}/cuda_kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu"
+    )
+    add_library(fpr_flashmla_pure SHARED ${FMLA_SOURCES})
+    target_include_directories(fpr_flashmla_pure PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../engine/mixed_cxx
+        "${FLASHMLA_CSRC}"
+        "${FLASHMLA_CSRC}/3rdparty/cutlass/include"
+        "${FLASHMLA_CSRC}/3rdparty/cutlass/tools/util/include"
+        "${FLASHMLA_CSRC}/3rdparty/kerutils/include"
+    )
+    target_compile_definitions(fpr_flashmla_pure PRIVATE
+        FLASH_MLA_IS_BUILD_ON_CUDA=1
+        $<$<COMPILE_LANGUAGE:CXX>:KERUTILS_IS_BUILD_ON_CUDA=1>
+        CUTLASS_ENABLE_TENSOR_CORE_MMA=1
+    )
+    set_target_properties(fpr_flashmla_pure PROPERTIES CUDA_ARCHITECTURES 90a)
+    target_compile_options(fpr_flashmla_pure PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wno-unused-parameter>
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math -DNDEBUG -Xcompiler=-fPIC>
+    )
+    target_link_libraries(fpr_flashmla_pure PRIVATE CUDA::cudart CUDA::cuda_driver)
+endif()
+
 add_executable(test_m1 test_m1.cpp)
 target_link_libraries(test_m1 PRIVATE fpr_pure_m1)
 target_compile_options(test_m1 PRIVATE -O3 -Wall -Wextra)
@@ -47,3 +95,11 @@ target_compile_options(test_m1 PRIVATE -O3 -Wall -Wextra)
 add_executable(test_m2 test_m2.cpp)
 target_link_libraries(test_m2 PRIVATE fpr_pure_m1)
 target_compile_options(test_m2 PRIVATE -O3 -Wall -Wextra)
+
+add_executable(test_m4_libs test_m4_libs.cpp)
+target_include_directories(test_m4_libs PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/mixed_cxx
+)
+target_link_libraries(test_m4_libs PRIVATE CUDA::cudart dl)
+target_compile_options(test_m4_libs PRIVATE -O3 -Wall -Wextra)

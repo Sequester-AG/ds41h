@@ -1,0 +1,74 @@
+# CMakeLists_stack.txt -- Unified 100% Pure C++20 + CUDA 13 build of the entire serving stack:
+#   - fpr_launch (pure C++20 supervisor)
+#   - fpr_core_cxx (pure C++20 + CUDA 13 Engine Core + FprEnginePure + MmAdmitter + VisionTower + xgrammar + ZMQ)
+# ZERO Python, ZERO libtorch, ZERO Triton, ZERO vLLM!
+
+cmake_minimum_required(VERSION 3.20)
+project(fpr_pure_stack LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
+
+set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "ds41h repo root")
+set(CORE_DIR "${REPO_ROOT}/fpr/core")
+set(PURE_DIR "${REPO_ROOT}/fpr/pure_cxx")
+set(PURE_M1_LIB "" CACHE FILEPATH "Path to libfpr_pure_m1.so")
+set(XGR_INC "" CACHE PATH "xgrammar include dir")
+set(XGR_LIB "" CACHE FILEPATH "Path to libxgrammar.a")
+set(ZMQ_INC "" CACHE PATH "libzmq include dir")
+set(ZMQ_LIB "" CACHE FILEPATH "Path to libzmq.a or libzmq.so")
+
+# 1. fpr_launch (pure C++20 supervisor)
+add_executable(fpr_launch "${CORE_DIR}/src/launch/fpr_launch.cpp")
+target_compile_options(fpr_launch PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(fpr_launch PRIVATE Threads::Threads)
+
+# 2. fpr_core_cxx (pure C++20 + CUDA 13 Engine Core)
+set(CORE_SRCS
+    "${PURE_DIR}/fpr_core_pure_main.cpp"
+    "${PURE_DIR}/engine_pure.cpp"
+    "${PURE_DIR}/mm_admitter.cpp"
+    "${CORE_DIR}/src/core/core.cc"
+    "${CORE_DIR}/src/core/lifecycle.cc"
+    "${CORE_DIR}/src/core/blockhash.cc"
+    "${CORE_DIR}/src/core2b/server.cc"
+    "${CORE_DIR}/src/grammar/grammar.cc"
+    "${CORE_DIR}/src/kv/kv_manager.cpp"
+    "${CORE_DIR}/src/scheduler/rank_scheduler.cpp"
+    "${CORE_DIR}/src/tables/tables.cpp"
+    "${CORE_DIR}/src/v1wire/v1wire.cc"
+    "${CORE_DIR}/src/v1wire/pyfloat.cc"
+)
+
+add_executable(fpr_core_cxx ${CORE_SRCS})
+target_include_directories(fpr_core_cxx PRIVATE
+    "${PURE_DIR}"
+    "${CORE_DIR}/include"
+    "${CORE_DIR}/src/core"
+    "${CORE_DIR}/src/core2b"
+    "${CORE_DIR}/src/kv"
+    "${CORE_DIR}/src/scheduler"
+    "${CORE_DIR}/src/v1wire"
+    "${CORE_DIR}/src/grammar"
+    "${REPO_ROOT}/fpr/engine/mixed_cxx"
+    "${ZMQ_INC}"
+    "${XGR_INC}/include"
+    "${XGR_INC}/3rdparty/picojson"
+    "${XGR_INC}/3rdparty/dlpack/include"
+)
+target_compile_definitions(fpr_core_cxx PRIVATE XGRAMMAR_ENABLE_CPPTRACE=0)
+target_compile_options(fpr_core_cxx PRIVATE -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(fpr_core_cxx PRIVATE
+    "${PURE_M1_LIB}"
+    "${XGR_LIB}"
+    "${ZMQ_LIB}"
+    CUDA::cudart
+    CUDA::cublasLt
+    Threads::Threads
+    dl
+)
