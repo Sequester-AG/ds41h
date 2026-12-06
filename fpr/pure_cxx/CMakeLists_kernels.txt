@@ -60,7 +60,9 @@ add_pure_kernel(idx2f_cand   "indexer2f/idx2f_cand.cu" INCLUDES "${CUTLASS_INC}"
 add_pure_kernel(idx2f_fcand8 "indexer2f/idx2f_fcand8.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
 add_pure_kernel(idx2f_pf4    "indexer2f/idx2f_pf4.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
 add_pure_kernel(idx2f_topk   "indexer2f/idx2f_topk.cu")
-add_pure_kernel(moe_x2       "moe_x2/moe_x2.cu" LIBS CUDA::cuda_driver)
+add_pure_kernel(moe_x2       "moe_x2/moe_x2.cu"
+                DEFS X2_PRE=0 X2_W8=1 X2_ASC=0 X2_W8G2=1 X2_G2_FIXED=1 X2_G2_FSCALE=4
+                LIBS CUDA::cuda_driver)
 add_pure_kernel(moe_v4       "moe_v4/moe_v4_cabi.cu" LIBS CUDA::cuda_driver)
 add_pure_kernel(moe_v4r      "moe_v4/route2_cabi.cu")
 

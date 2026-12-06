@@ -537,7 +537,7 @@ struct RankState {
     DevBuf sh_h;             // bf16 [4 * max_R, 576]
     DevBuf sh_out;           // bf16 [4 * max_R, 5120]
     DevBuf moe_ecs, moe_t1, moe_t2, moe_counts, moe_slotmap;
-    DevBuf moe_img, moe_himg, moe_yout, moe_ctr;
+    DevBuf moe_img, moe_himg, moe_yout, moe_ctr, moe_ptok, moe_inv;
     DevBuf moe_part;         // bf16 [4 * max_R, 5120]
 
     // Engram buffers
@@ -1004,7 +1004,9 @@ struct FprEnginePure::Impl {
         const int64_t W = cfg.world_size;
         const int64_t S = cfg.max_seqs;
         const int64_t WR = W * R;
-        const int64_t max_ec = kNumExperts + (WR * kTopKExperts + 63) / 64 + 64;
+        // MoE runs in chunks of <= 1024 tokens (below route2r's one_max_t=1365 limit)
+        constexpr int64_t kMoeChunkMax = 1024;
+        const int64_t max_ec = kNumExperts + (kMoeChunkMax * kTopKExperts + 63) / 64 + 64;
 
         bool ok =
             rs.token_ids_d.alloc(r, R * sizeof(int32_t)) &&
@@ -1077,22 +1079,24 @@ struct FprEnginePure::Impl {
             rs.sh_gu.alloc(r, WR * (2 * kSharedInterLocal) * 2) &&
             rs.sh_h.alloc(r, WR * kSharedInterLocal * 2) &&
             rs.sh_out.alloc(r, WR * kHidden * 2) &&
-            rs.moe_ecs.alloc(r, max_ec * 512) &&
-            rs.moe_t1.alloc(r, max_ec * 9 * 16) &&
-            rs.moe_t2.alloc(r, max_ec * 40 * 16) &&
+            rs.moe_ecs.alloc(r, max_ec * 800) &&
+            rs.moe_t1.alloc(r, max_ec * 9 * 24) &&
+            rs.moe_t2.alloc(r, max_ec * 40 * 24) &&
             rs.moe_counts.alloc(r, 16 * sizeof(int32_t), true) &&
-            rs.moe_slotmap.alloc(r, WR * kTopKExperts * sizeof(int32_t)) &&
-            rs.moe_img.alloc(r, max_ec * 64 * 5120) &&
+            rs.moe_slotmap.alloc(r, kMoeChunkMax * kTopKExperts * sizeof(int32_t)) &&
+            rs.moe_img.alloc(r, max_ec * 64 * 5120 * 2) &&
             rs.moe_himg.alloc(r, max_ec * 64 * 1152) &&
-            rs.moe_yout.alloc(r, WR * kTopKExperts * kHidden * 2) &&
+            rs.moe_yout.alloc(r, max_ec * 64 * kHidden * 2) &&
             rs.moe_ctr.alloc(r, 16 * sizeof(int32_t), true) &&
+            rs.moe_ptok.alloc(r, kMoeChunkMax * sizeof(int32_t), true) &&
+            rs.moe_inv.alloc(r, kMoeChunkMax * sizeof(float), true) &&
             rs.moe_part.alloc(r, WR * kHidden * 2) &&
             rs.eg_hash_out.alloc(r, R * 2 * 24 * sizeof(int32_t)) &&
             rs.eg_keep.alloc(r, R) &&
             rs.eg_err.alloc(r, 3 * sizeof(int32_t), true) &&
             rs.eg_rows.alloc(r, R * 24 * 256 * 2) &&
             rs.eg_kv.alloc(r, R * 25600 * 2) &&
-            rs.eg_ring.alloc(r, S * 16 * 2 * sizeof(int32_t), true) &&
+            rs.eg_ring.alloc(r, S * 32 * 2 * sizeof(int32_t), true) &&
             rs.eg_meta_d.alloc(r, (2 + S * 7) * sizeof(int32_t), true) &&
             rs.sample_rows_d.alloc(r, S * sizeof(int32_t)) &&
             rs.h_sample.alloc(r, S * kHidden * 2) &&
@@ -1276,7 +1280,11 @@ struct FprEnginePure::Impl {
         }
         for (auto& th : workers) th.join();
         for (int r = 0; r < W; ++r) {
-            if (rank_rc[r] != FPR_OK) return fpr::Status::INTERNAL;
+            if (rank_rc[r] != FPR_OK) {
+                std::fprintf(stderr, "[FprEnginePure] step %lld rank %d failed rc=%d\n",
+                             (long long)in.step, r, rank_rc[r]);
+                return fpr::Status::INTERNAL;
+            }
         }
 
         // 5. TP4 LM Head + Optional Bitmask + Distributed Sampling (greedy argmax OR exact Philox4x32-10 temp/top-p/top-k)
@@ -1596,10 +1604,22 @@ struct FprEnginePure::Impl {
                 m_start[s] = static_cast<int32_t>(se.start);
                 auto rit = reqs.find(se.rid);
                 m_slot[s] = (rit != reqs.end()) ? rit->second.ring_slot : -1;
+                // Exact match to engine.py:5328-5333: s_look[s][col] = token at (start - 1 - col)
                 auto pit = prev_by_rid.find(se.rid);
-                for (int j = 0; j < 3; ++j) {
-                    m_look[s * 3 + j] = (pit != prev_by_rid.end() && j < static_cast<int>(pit->second->size()))
-                                            ? (*pit->second)[j] : -1;
+                if (rit != reqs.end() && se.start <= static_cast<int64_t>(rit->second.history.size())) {
+                    const auto& h = rit->second.history;
+                    for (int j = 0; j < 3; ++j) {
+                        const int64_t idx = se.start - 1 - j;
+                        m_look[s * 3 + j] = (idx >= 0) ? h[static_cast<size_t>(idx)] : -1;
+                    }
+                } else if (pit != prev_by_rid.end() && !pit->second->empty()) {
+                    const auto& pt = *pit->second;
+                    const int psz = static_cast<int>(pt.size());
+                    for (int j = 0; j < 3; ++j) {
+                        m_look[s * 3 + j] = (j < psz) ? pt[static_cast<size_t>(psz - 1 - j)] : -1;
+                    }
+                } else {
+                    for (int j = 0; j < 3; ++j) m_look[s * 3 + j] = -1;
                 }
             }
             cudaMemcpyAsync(rs.eg_meta_d.ptr, meta.data(), meta.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
@@ -1680,7 +1700,13 @@ struct FprEnginePure::Impl {
         float* cur_pre = static_cast<float*>(rs.pre_a.ptr);
         float* nxt_pre = static_cast<float*>(rs.pre_b.ptr);
 
-        auto run_mhc_boundary_ex = [&](const void* in_y, const void* in_rs,
+        auto fail_op = [&](int L, const char* op, int rc) -> int {
+            cudaError_t ce = cudaGetLastError();
+            std::fprintf(stderr, "[FprEnginePure] FAIL rank=%d L=%d R_pad=%d n_real=%d op=%s rc=%d cuda=%d(%s)\n",
+                         r, L, R_pad, n_real, op, rc, (int)ce, cudaGetErrorString(ce));
+            return FPR_E_CUDA;
+        };
+        auto run_mhc_boundary_ex = [&](int L_dbg, const void* in_y, const void* in_rs,
                                        float* in_post, float* in_comb,
                                        float* in_lag,
                                        const DevBuf& fnf, const DevBuf& sc, const DevBuf& bs, const DevBuf& nw,
@@ -1688,14 +1714,17 @@ struct FprEnginePure::Impl {
             if (R_pad <= 512) {
                 FprMhcfFrowArgs fr{call, in_y, in_rs, in_post, in_comb, in_lag,
                                    static_cast<const float*>(nw.ptr), kRmsEps, out_rs, rs.x_buf.ptr, ptok_out, R_pad};
-                if (kernels.mhcf_frow(&fr) != FPR_OK) return FPR_E_CUDA;
+                int rc = kernels.mhcf_frow(&fr);
+                if (rc != FPR_OK) return fail_op(L_dbg, "mhcf.frow", rc);
                 FprMhcfFmixArgs fm{call, out_rs, static_cast<const float*>(fnf.ptr),
                                    static_cast<float*>(rs.mhc_scratch.ptr), R_pad, 0};
-                if (kernels.mhcf_fmix(&fm) != FPR_OK) return FPR_E_CUDA;
+                rc = kernels.mhcf_fmix(&fm);
+                if (rc != FPR_OK) return fail_op(L_dbg, "mhcf.fmix", rc);
                 FprMhcfFbMixArgs fbm{call, static_cast<float*>(rs.mhc_scratch.ptr),
                                      static_cast<const float*>(sc.ptr), static_cast<const float*>(bs.ptr),
                                      kRmsEps, kHcEps, kHcSinkhornIters, nxt_pre, nxt_post, nxt_comb, R_pad};
-                if (kernels.mhcf_fb_mix(&fbm) != FPR_OK) return FPR_E_CUDA;
+                rc = kernels.mhcf_fb_mix(&fbm);
+                if (rc != FPR_OK) return fail_op(L_dbg, "mhcf.fb_mix", rc);
             } else {
                 // Chunked path for R_pad > 512 (128-row chunks matching engine.py:2740)
                 constexpr int32_t kChunk = 128;
@@ -1709,13 +1738,16 @@ struct FprEnginePure::Impl {
                     int32_t* pt_c = ptok_out ? (ptok_out + c0) : nullptr;
                     FprMhcfFaArgs fa{call, y_c, r_c, in_post + c0 * 4, in_comb + c0 * 16, in_lag + c0 * 4,
                                      static_cast<const float*>(fnf.ptr), xn_c, part, cr, 0};
-                    if (kernels.mhcf_fa(&fa) != FPR_OK) return FPR_E_CUDA;
+                    int rc = kernels.mhcf_fa(&fa);
+                    if (rc != FPR_OK) return fail_op(L_dbg, "mhcf.fa", rc);
                     FprMhcfFbOutArgs fbo{call, part, static_cast<const float*>(nw.ptr), kRmsEps, x_c, pt_c, cr};
-                    if (kernels.mhcf_fb_out(&fbo) != FPR_OK) return FPR_E_CUDA;
+                    rc = kernels.mhcf_fb_out(&fbo);
+                    if (rc != FPR_OK) return fail_op(L_dbg, "mhcf.fb_out", rc);
                     FprMhcfFbMixArgs fbm{call, part, static_cast<const float*>(sc.ptr), static_cast<const float*>(bs.ptr),
                                          kRmsEps, kHcEps, kHcSinkhornIters,
                                          nxt_pre + c0 * 4, nxt_post + c0 * 4, nxt_comb + c0 * 16, cr};
-                    if (kernels.mhcf_fb_mix(&fbm) != FPR_OK) return FPR_E_CUDA;
+                    rc = kernels.mhcf_fb_mix(&fbm);
+                    if (rc != FPR_OK) return fail_op(L_dbg, "mhcf.fb_mix_c", rc);
                 }
             }
             cur_rs = out_rs;
@@ -1749,7 +1781,7 @@ struct FprEnginePure::Impl {
                 ga.ctas = 8;
                 ga.threads = 512;
                 ga.unroll = 4;
-                if (kernels.engram_gather(&ga) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.engram_gather(&ga) != FPR_OK) return fail_op(L, "L_line_1768", -1);
 
                 // w8a16.gemm takes <= 128 rows per call (mixed_cxx_engram.py:159)
                 for (int32_t r0 = 0; r0 < R_pad; r0 += 128) {
@@ -1769,7 +1801,7 @@ struct FprEnginePure::Impl {
                     wg.rows_per_group = 0;
                     wg.kx_per_group = 0;
                     wg.splits = 1;
-                    if (kernels.w8a16_gemm(&wg) != FPR_OK) return FPR_E_CUDA;
+                    if (kernels.w8a16_gemm(&wg) != FPR_OK) return fail_op(L, "L_line_1788", -1);
                 }
 
                 // MODE 1 (x_in == nullptr): nxt_rs = hc_post(y_buf, cur_rs, cur_post, cur_comb) + engram_inject
@@ -1789,20 +1821,20 @@ struct FprEnginePure::Impl {
                 ia.eps = kRmsEps;
                 ia.clampv = 1e-6;
                 ia.out = nxt_rs;
-                if (kernels.engram_inject(&ia) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.engram_inject(&ia) != FPR_OK) return fail_op(L, "L_line_1808", -1);
 
                 // Identity-mode Pre-Attention mHC boundary on (zero_y, nxt_rs, zero_post, eye_comb, lag=cur_pre)
-                if (run_mhc_boundary_ex(rs.zero_y.ptr, nxt_rs,
+                if (run_mhc_boundary_ex(L, rs.zero_y.ptr, nxt_rs,
                                         static_cast<float*>(rs.zero_post.ptr),
                                         static_cast<float*>(rs.eye_comb.ptr),
                                         cur_pre, lw.fa_fnf, lw.sa, lw.ba, lw.na, nullptr, cur_rs) != FPR_OK) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1815", -1);
                 }
             } else {
                 // Standard Pre-Attention mHC boundary
-                if (run_mhc_boundary_ex(rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
+                if (run_mhc_boundary_ex(L, rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
                                         lw.fa_fnf, lw.sa, lw.ba, lw.na, nullptr, nxt_rs) != FPR_OK) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1821", -1);
                 }
             }
 
@@ -1817,7 +1849,7 @@ struct FprEnginePure::Impl {
             if (!rs.lt.gemm_bf16_tn(st, R_pad, kQLora + kKvLora, kHidden,
                                     rs.x_buf.ptr, kHidden, lw.wqkv_a.ptr, kHidden,
                                     rs.qkv_a.ptr, kQLora + kKvLora)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_1836", -1);
             }
             // Fused RMSNorm(q_a) + RMSNorm(kv_a) + RoPE(kv_a[:, 448:512])
             {
@@ -1839,7 +1871,7 @@ struct FprEnginePure::Impl {
                 a.eps = kRmsEps;
                 a.pos = static_cast<const int64_t*>(rs.pos_d.ptr);
                 a.cos_sin = cs_ptr;
-                if (kernels.attn_norm_rope2(&a) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.attn_norm_rope2(&a) != FPR_OK) return fail_op(L, "L_line_1858", -1);
             }
 
             // B2. Compressor (KV-source layers 2, 8, 14, 20) + DSA Sparse Indexer (layers 2, 8, 14, 20, 24, 28, 32, 36)
@@ -1858,7 +1890,7 @@ struct FprEnginePure::Impl {
                 if (!rs.lt.gemm_bf16_tn_f32out(st, n_real, 512 * ratio, kHidden,
                                                rs.x_buf.ptr, kHidden, lw.comp_w.ptr, kHidden,
                                                static_cast<float*>(rs.comp_score_f32.ptr), 512 * ratio)) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1877", -1);
                 }
                 // 2. fused_save_compress_norm -> comp_latent [n_real, 512] bf16
                 if (launch_compress_norm(st, static_cast<const float*>(rs.comp_score_f32.ptr),
@@ -1868,7 +1900,7 @@ struct FprEnginePure::Impl {
                                          static_cast<const int32_t*>(rs.seq_of_row_d.ptr),
                                          lw.comp_norm.ptr, rs.comp_latent.ptr,
                                          n_real, S_cur, 8, ratio, kRmsEps) != cudaSuccess) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1887", -1);
                 }
                 // 3. rope_quant_insert_v4 -> comp_pools[kv_pool] (584-B V4 record)
                 if (launch_rope_quant_insert_v4(st, rs.comp_latent.ptr,
@@ -1876,20 +1908,20 @@ struct FprEnginePure::Impl {
                                                 cs_ptr,
                                                 static_cast<uint8_t*>(rs.comp_pools[kv_pool].ptr),
                                                 cslot_d, n_real, cstride, rpp, ratio) != cudaSuccess) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1895", -1);
                 }
                 // 4. k_pre [n_real, 128] = comp_latent @ idx_wk^T -> indexer_k_norm_rope_store -> idx_pools[kv_pool]
                 if (!rs.lt.gemm_bf16_tn(st, n_real, 128, 512,
                                         rs.comp_latent.ptr, 512, lw.idx_wk.ptr, 512,
                                         rs.idx_k_pre.ptr, 128)) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1901", -1);
                 }
                 if (launch_indexer_k_norm_rope_store(st, rs.idx_k_pre.ptr,
                                                      static_cast<const int64_t*>(rs.pos_d.ptr),
                                                      cs_ptr, lw.idx_k_norm.ptr,
                                                      static_cast<uint8_t*>(rs.idx_pools[kv_pool].ptr),
                                                      cslot_d, n_real, istride, rpp, ratio, kRmsEps) != cudaSuccess) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_1908", -1);
                 }
             }
 
@@ -1907,7 +1939,7 @@ struct FprEnginePure::Impl {
                                                     static_cast<int32_t*>(rs.fmla_indices.ptr),
                                                     static_cast<int32_t*>(rs.fmla_topk_len.ptr),
                                                     R_pad, 512, rpp) != cudaSuccess) {
-                        return FPR_E_CUDA;
+                        return fail_op(L, "L_line_1926", -1);
                     }
                 } else {
                     // Long-context (>512) exact DSA sparse indexer using M3 libfpr_k_idx2f_fcand8 + idx2f_topk
@@ -1917,7 +1949,7 @@ struct FprEnginePure::Impl {
                         !rs.lt.gemm_bf16_tn(st, n_real, 4096, kQLora,
                                             rs.q_normed.ptr, kQLora, lw.idx_wq_b.ptr, kQLora,
                                             rs.idx_q_bf16.ptr, 4096)) {
-                        return FPR_E_CUDA;
+                        return fail_op(L, "L_line_1936", -1);
                     }
                     const float sm_s = 1.0f / std::sqrt(128.0f);
                     const float hd_s = 1.0f / std::sqrt(32.0f);
@@ -1925,7 +1957,7 @@ struct FprEnginePure::Impl {
                                                     rs.idx_q_bf16.ptr, cs_ptr, rs.idx_w_bf16.ptr,
                                                     rs.idx_q_fp8.ptr, static_cast<float*>(rs.idx_w_out.ptr),
                                                     n_real, sm_s, hd_s) != cudaSuccess) {
-                        return FPR_E_CUDA;
+                        return fail_op(L, "L_line_1944", -1);
                     }
                     const int64_t ld_out = ((max_clen + 7) / 8) * 8;
                     const int64_t nblocks = ld_out / 8;
@@ -1950,7 +1982,7 @@ struct FprEnginePure::Impl {
                         da.bt_cols = ld_bt;
                         da.out = static_cast<float*>(rs.idx_logits_f32.ptr);
                         da.ld_out = ld_out;
-                        if (kernels.idx_f8_logits_dense(&da) != FPR_OK) return FPR_E_CUDA;
+                        if (kernels.idx_f8_logits_dense(&da) != FPR_OK) return fail_op(L, "L_line_1969", -1);
 
                         FprIdx2fTopkBlockMaxArgs bma{};
                         bma.call = call;
@@ -1961,7 +1993,7 @@ struct FprEnginePure::Impl {
                         bma.out = static_cast<float*>(rs.idx_bmax_f32.ptr);
                         bma.ld_out = nblocks;
                         bma.max_len = max_clen;
-                        if (kernels.idx_topk_block_max(&bma) != FPR_OK) return FPR_E_CUDA;
+                        if (kernels.idx_topk_block_max(&bma) != FPR_OK) return fail_op(L, "L_line_1980", -1);
 
                         FprIdx2fTopkTopkArgs tka{};
                         tka.call = call;
@@ -1979,7 +2011,7 @@ struct FprEnginePure::Impl {
                         tka.slow = static_cast<int32_t*>(rs.idx_slow_cnt.ptr);
                         tka.stop = 0;
                         tka.rows = rc;
-                        if (kernels.idx_topk_topk(&tka) != FPR_OK) return FPR_E_CUDA;
+                        if (kernels.idx_topk_topk(&tka) != FPR_OK) return fail_op(L, "L_line_1998", -1);
                     }
                     if (launch_local_to_global_topk(st, static_cast<const int32_t*>(rs.idx_local_topk.ptr),
                                                     static_cast<const int32_t*>(rs.bt_d.ptr), ld_bt,
@@ -1988,7 +2020,7 @@ struct FprEnginePure::Impl {
                                                     static_cast<int32_t*>(rs.fmla_indices.ptr),
                                                     static_cast<int32_t*>(rs.fmla_topk_len.ptr),
                                                     R_pad, 512, rpp) != cudaSuccess) {
-                        return FPR_E_CUDA;
+                        return fail_op(L, "L_line_2007", -1);
                     }
                 }
             }
@@ -1997,7 +2029,7 @@ struct FprEnginePure::Impl {
             if (!rs.lt.gemm_bf16_tn(st, R_pad, kNumHeads * kHeadDim, kQLora,
                                     rs.q_normed.ptr, kQLora, lw.wq_b.ptr, kQLora,
                                     rs.q_buf.ptr, kNumHeads * kHeadDim)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2016", -1);
             }
             // RoPE(q) + sliding-window KV cache insert into win_pools[L] (ALL 40 layers, block=32, shift=5, stride=19,008 B)
             {
@@ -2014,7 +2046,7 @@ struct FprEnginePure::Impl {
                 a.t = R_pad;
                 a.nh = kNumHeads;
                 a.do_insert = 1;
-                if (kernels.attn_rope_q_insert(&a) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.attn_rope_q_insert(&a) != FPR_OK) return fail_op(L, "L_line_2033", -1);
             }
 
             // FlashMLA Sparse Decode:
@@ -2071,14 +2103,14 @@ struct FprEnginePure::Impl {
                 fa.num_splits = static_cast<int32_t*>(rs.fmla_num_splits.ptr);
                 fa.lse_accum = static_cast<float*>(rs.fmla_lse_accum.ptr);
                 fa.o_accum = static_cast<float*>(rs.fmla_o_accum.ptr);
-                if (kernels.fmla_sparse_decode(&fa) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.fmla_sparse_decode(&fa) != FPR_OK) return fail_op(L, "L_line_2090", -1);
             }
 
             // Inverse RoPE on o[:, :, 448:512]
             {
                 FprAttnDenseInvRopeArgs a{call, rs.o_buf.ptr, static_cast<const int64_t*>(rs.pos_d.ptr),
                                           cs_ptr, R_pad, kNumHeads};
-                if (kernels.attn_inv_rope(&a) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.attn_inv_rope(&a) != FPR_OK) return fail_op(L, "L_line_2097", -1);
             }
 
             // Grouped Output Projection wo_a: NN batched GEMM (o[R_pad, 8, 4096] @ wo_aT[8, 4096, 1024] -> o_a[R_pad, 8, 1024])
@@ -2087,27 +2119,27 @@ struct FprEnginePure::Impl {
                     rs.o_buf.ptr, 4096, kOGroups * 4096,
                     lw.wo_aT.ptr, 4096 * kOLora, kOLora,
                     rs.o_a_buf.ptr, kOLora, kOGroups * kOLora)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2106", -1);
             }
             // wo_b: y_buf[R_pad, 5120] = o_a_buf[R_pad, 8192] @ wo_b[5120, 8192]^T
             if (!rs.lt.gemm_bf16_tn(st, R_pad, kHidden, kOGroups * kOLora,
                                     rs.o_a_buf.ptr, kOGroups * kOLora, lw.wo_b.ptr, kOGroups * kOLora,
                                     rs.y_buf.ptr, kHidden)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2112", -1);
             }
 
             // C. Pre-FFN mHC boundary (produces ptok_d prescale exponents for MoE FP4 quantization!)
-            if (run_mhc_boundary_ex(rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
+            if (run_mhc_boundary_ex(L, rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
                                     lw.ff_fnf, lw.sf, lw.bf, lw.nf,
                                     static_cast<int32_t*>(rs.ptok_d.ptr), nxt_rs) != FPR_OK) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2119", -1);
             }
 
             // D. MoE Router (exact moe_raw.cu k_router_top with ptok_d + valid_d + multimodal bias_vl!)
             if (!rs.lt.gemm_bf16_tn_f32out(st, R_pad, kNumExperts, kHidden,
                                            rs.x_buf.ptr, kHidden, lw.gate_w.ptr, kHidden,
                                            static_cast<float*>(rs.gate_logits.ptr), kNumExperts)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2126", -1);
             }
             if (launch_router_top6(st, static_cast<const float*>(rs.gate_logits.ptr),
                                    static_cast<const float*>(lw.gate_b.ptr),
@@ -2115,7 +2147,7 @@ struct FprEnginePure::Impl {
                                    R_pad, kRouteScale,
                                    static_cast<const int32_t*>(rs.ptok_d.ptr),
                                    static_cast<const uint8_t*>(rs.valid_d.ptr)) != cudaSuccess) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2134", -1);
             }
             // Multimodal image tokens (129264..129268) route with bias_vl (exact match to engine.py:2842)
             if (!img_route_rows.empty() && lw.bias_vl.ptr) {
@@ -2125,7 +2157,7 @@ struct FprEnginePure::Impl {
                                        R_pad, kRouteScale,
                                        static_cast<const int32_t*>(rs.ptok_d.ptr),
                                        static_cast<const uint8_t*>(rs.valid_d.ptr)) != cudaSuccess) {
-                    return FPR_E_CUDA;
+                    return fail_op(L, "L_line_2144", -1);
                 }
                 for (int32_t row : img_route_rows) {
                     cudaMemcpyAsync(static_cast<uint8_t*>(rs.route_row.ptr) + static_cast<size_t>(row) * 64,
@@ -2151,79 +2183,109 @@ struct FprEnginePure::Impl {
                 }
                 ag.epoch = static_cast<uint32_t*>(rs.ag_epoch.ptr);
                 ag.ncta = ag_ncta;
-                if (kernels.comm_ag_push2(&ag) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.comm_ag_push2(&ag) != FPR_OK) return fail_op(L, "L_line_2170", -1);
 
                 FprCommWaitArgs wt{call, static_cast<const uint32_t*>(rs.ag_flag.ptr),
                                    static_cast<const uint32_t*>(rs.ag_epoch.ptr),
                                    static_cast<uint32_t>(W * ag_ncta)};
-                if (kernels.comm_wait(&wt) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.comm_wait(&wt) != FPR_OK) return fail_op(L, "L_line_2175", -1);
             }
 
             // TP4 Shared Expert: sh_out[WR, 5120] = moe_v4.swiglu(ag_x @ sw13^T) @ sw2^T
             if (!rs.lt.gemm_bf16_tn(st, WR, 2 * kSharedInterLocal, kHidden,
                                     rs.ag_x.ptr, kHidden, lw.sw13.ptr, kHidden,
                                     rs.sh_gu.ptr, 2 * kSharedInterLocal)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2182", -1);
             }
             {
                 MoeV4SwigluArgs swa{call, rs.sh_gu.ptr, rs.sh_h.ptr, WR, kSharedInterLocal};
-                if (kernels.moe_v4_swiglu(&swa) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.moe_v4_swiglu(&swa) != FPR_OK) return fail_op(L, "L_line_2186", -1);
             }
             if (!rs.lt.gemm_bf16_tn(st, WR, kHidden, kSharedInterLocal,
                                     rs.sh_h.ptr, kSharedInterLocal, lw.sw2.ptr, kSharedInterLocal,
                                     rs.sh_out.ptr, kHidden)) {
-                return FPR_E_CUDA;
+                return fail_op(L, "L_line_2191", -1);
             }
 
-            // TP4 Routed W4A8 MoE: route2r -> moe_x2.run_w4a8 -> combine(with sh_out!)
+            // TP4 Routed FP4 MoE in <= 1024-token chunks (stays below route2r's one_max_t=1365 limit)
             {
-                MoeV4Route2rArgs r2{};
-                r2.call = call;
-                r2.rows = rs.ag_route.ptr;
-                r2.T = WR;
-                r2.ecs = rs.moe_ecs.ptr;
-                r2.t1 = rs.moe_t1.ptr;
-                r2.t2 = rs.moe_t2.ptr;
-                r2.counts = static_cast<int32_t*>(rs.moe_counts.ptr);
-                r2.slotmap = static_cast<int32_t*>(rs.moe_slotmap.ptr);
-                r2.ecs_bytes = static_cast<int64_t>(rs.moe_ecs.bytes);
-                r2.t1_bytes = static_cast<int64_t>(rs.moe_t1.bytes);
-                r2.t2_bytes = static_cast<int64_t>(rs.moe_t2.bytes);
-                r2.counts_n = 16;
-                r2.slotmap_n = static_cast<int64_t>(WR) * kTopKExperts;
-                r2.grid = 0;
-                r2.pdl = 3;
-                r2.one_max_t = 1365;
-                if (kernels.moe_v4r_route2r(&r2) != FPR_OK) return FPR_E_CUDA;
+                static const bool use_v4_moe = (std::getenv("FPR_PURE_MOE_V4") != nullptr &&
+                                                std::getenv("FPR_PURE_MOE_V4")[0] == '1');
+                constexpr int32_t kMoeChunk = 1024;
+                for (int32_t t0 = 0; t0 < WR; t0 += kMoeChunk) {
+                    const int32_t ct = std::min(kMoeChunk, WR - t0);
+                    const void* x_c = static_cast<const uint8_t*>(rs.ag_x.ptr) + static_cast<size_t>(t0) * kHidden * 2;
+                    const void* rt_c = static_cast<const uint8_t*>(rs.ag_route.ptr) + static_cast<size_t>(t0) * 64;
+                    const void* sh_c = static_cast<const uint8_t*>(rs.sh_out.ptr) + static_cast<size_t>(t0) * kHidden * 2;
+                    void* part_c = static_cast<uint8_t*>(rs.moe_part.ptr) + static_cast<size_t>(t0) * kHidden * 2;
 
-                cudaMemsetAsync(rs.moe_ctr.ptr, 0, 16 * sizeof(int32_t), st);
-                FprMoeX2RunArgs x2{};
-                x2.call = call;
-                x2.w13 = static_cast<const uint8_t*>(lw.w13.ptr);
-                x2.s13 = static_cast<const uint8_t*>(lw.s13.ptr);
-                x2.w2 = static_cast<const uint8_t*>(lw.w2.ptr);
-                x2.s2 = static_cast<const uint8_t*>(lw.s2.ptr);
-                x2.E = kNumExperts;
-                x2.x = rs.ag_x.ptr;
-                x2.T = WR;
-                x2.ecs = rs.moe_ecs.ptr;
-                x2.counts = static_cast<const int32_t*>(rs.moe_counts.ptr);
-                x2.img = rs.moe_img.ptr;
-                x2.img_bytes = static_cast<int64_t>(rs.moe_img.bytes);
-                x2.himg = rs.moe_himg.ptr;
-                x2.himg_bytes = static_cast<int64_t>(rs.moe_himg.bytes);
-                x2.yout = rs.moe_yout.ptr;
-                x2.ctr = static_cast<int32_t*>(rs.moe_ctr.ptr);
-                if (kernels.moe_x2_run_w4a8(&x2) != FPR_OK) return FPR_E_CUDA;
+                    MoeV4Route2rArgs r2{};
+                    r2.call = call;
+                    r2.rows = rt_c;
+                    r2.T = ct;
+                    r2.ecs = rs.moe_ecs.ptr;
+                    r2.t1 = rs.moe_t1.ptr;
+                    r2.t2 = rs.moe_t2.ptr;
+                    r2.counts = static_cast<int32_t*>(rs.moe_counts.ptr);
+                    r2.slotmap = static_cast<int32_t*>(rs.moe_slotmap.ptr);
+                    r2.ecs_bytes = static_cast<int64_t>(rs.moe_ecs.bytes);
+                    r2.t1_bytes = static_cast<int64_t>(rs.moe_t1.bytes);
+                    r2.t2_bytes = static_cast<int64_t>(rs.moe_t2.bytes);
+                    r2.counts_n = 16;
+                    r2.slotmap_n = static_cast<int64_t>(ct) * kTopKExperts;
+                    r2.grid = 0;
+                    r2.pdl = 3;
+                    r2.one_max_t = 1365;
+                    if (kernels.moe_v4r_route2r(&r2) != FPR_OK) return fail_op(L, "moe_v4r.route2r", -1);
 
-                MoeV4CombineArgs cb{};
-                cb.call = call;
-                cb.Y = rs.moe_yout.ptr;
-                cb.slotmap = static_cast<const int32_t*>(rs.moe_slotmap.ptr);
-                cb.sh = rs.sh_out.ptr;
-                cb.out = rs.moe_part.ptr;
-                cb.T = WR;
-                if (kernels.moe_v4_combine(&cb) != FPR_OK) return FPR_E_CUDA;
+                    if (use_v4_moe) {
+                        MoeV4Prepr6Args p6{call, x_c, rs.moe_ecs.ptr, static_cast<int32_t*>(rs.moe_counts.ptr),
+                                           rs.moe_img.ptr, static_cast<int32_t*>(rs.moe_ptok.ptr),
+                                           static_cast<float*>(rs.moe_inv.ptr), ct, 132};
+                        if (kernels.moe_v4_prepr6(&p6) != FPR_OK) return fail_op(L, "moe_v4.prepr6", -1);
+                        MoeV4Gemm1rArgs g1{call, static_cast<const uint8_t*>(lw.w13.ptr),
+                                           static_cast<const uint8_t*>(lw.s13.ptr), kNumExperts,
+                                           rs.moe_ecs.ptr, rs.moe_t1.ptr,
+                                           static_cast<const int32_t*>(rs.moe_counts.ptr),
+                                           rs.moe_img.ptr, rs.moe_himg.ptr, 0};
+                        if (kernels.moe_v4_gemm1r(&g1) != FPR_OK) return fail_op(L, "moe_v4.gemm1r", -1);
+                        MoeV4Gemm2rArgs g2{call, static_cast<const uint8_t*>(lw.w2.ptr),
+                                           static_cast<const uint8_t*>(lw.s2.ptr), kNumExperts,
+                                           rs.moe_ecs.ptr, rs.moe_t2.ptr,
+                                           static_cast<const int32_t*>(rs.moe_counts.ptr),
+                                           rs.moe_himg.ptr, rs.moe_yout.ptr, 0};
+                        if (kernels.moe_v4_gemm2r(&g2) != FPR_OK) return fail_op(L, "moe_v4.gemm2r", -1);
+                    } else {
+                        cudaMemsetAsync(rs.moe_ctr.ptr, 0, 16 * sizeof(int32_t), st);
+                        FprMoeX2RunArgs x2{};
+                        x2.call = call;
+                        x2.w13 = static_cast<const uint8_t*>(lw.w13.ptr);
+                        x2.s13 = static_cast<const uint8_t*>(lw.s13.ptr);
+                        x2.w2 = static_cast<const uint8_t*>(lw.w2.ptr);
+                        x2.s2 = static_cast<const uint8_t*>(lw.s2.ptr);
+                        x2.E = kNumExperts;
+                        x2.x = x_c;
+                        x2.T = ct;
+                        x2.ecs = rs.moe_ecs.ptr;
+                        x2.counts = static_cast<const int32_t*>(rs.moe_counts.ptr);
+                        x2.img = rs.moe_img.ptr;
+                        x2.img_bytes = static_cast<int64_t>(rs.moe_img.bytes);
+                        x2.himg = rs.moe_himg.ptr;
+                        x2.himg_bytes = static_cast<int64_t>(rs.moe_himg.bytes);
+                        x2.yout = rs.moe_yout.ptr;
+                        x2.ctr = static_cast<int32_t*>(rs.moe_ctr.ptr);
+                        if (kernels.moe_x2_run_w4a8(&x2) != FPR_OK) return fail_op(L, "moe_x2.run_w4a8", -1);
+                    }
+
+                    MoeV4CombineArgs cb{};
+                    cb.call = call;
+                    cb.Y = rs.moe_yout.ptr;
+                    cb.slotmap = static_cast<const int32_t*>(rs.moe_slotmap.ptr);
+                    cb.sh = sh_c;
+                    cb.out = part_c;
+                    cb.T = ct;
+                    if (kernels.moe_v4_combine(&cb) != FPR_OK) return fail_op(L, "moe_v4.combine", -1);
+                }
             }
 
             // NVLink Reduce-Scatter back to each rank's [R_pad, 5120] -> rs.y_buf
@@ -2240,7 +2302,7 @@ struct FprEnginePure::Impl {
                 }
                 rsp.epoch = static_cast<uint32_t*>(rs.rs_epoch.ptr);
                 rsp.ncta = rs_ncta;
-                if (kernels.comm_rs_push(&rsp) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.comm_rs_push(&rsp) != FPR_OK) return fail_op(L, "L_line_2259", -1);
 
                 FprCommRsSumArgs rss{};
                 rss.c = call;
@@ -2252,7 +2314,7 @@ struct FprEnginePure::Impl {
                 rss.signals = static_cast<uint32_t>(W * rs_ncta);
                 rss.out = rs.y_buf.ptr;
                 rss.ncta = 64;
-                if (kernels.comm_rs_sum(&rss) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.comm_rs_sum(&rss) != FPR_OK) return fail_op(L, "L_line_2271", -1);
             }
         }
 
@@ -2260,7 +2322,7 @@ struct FprEnginePure::Impl {
         if (R_pad <= 512) {
             FprMhcfFrowArgs fr{call, rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
                                static_cast<const float*>(rs.norm_w.ptr), kRmsEps, nxt_rs, rs.x_buf.ptr, nullptr, R_pad};
-            if (kernels.mhcf_frow(&fr) != FPR_OK) return FPR_E_CUDA;
+            if (kernels.mhcf_frow(&fr) != FPR_OK) return fail_op(40, "final_frow", -1);
         } else {
             // Chunked mhc.k1a_x + mhc.k1b_out for R_pad > 512 (exact match to engine.py:3929)
             constexpr int32_t kChunk = 128;
@@ -2271,10 +2333,10 @@ struct FprEnginePure::Impl {
                 void* xn_c = static_cast<uint8_t*>(nxt_rs) + static_cast<size_t>(c0) * kHcMult * kHidden * 2;
                 void* x_c = static_cast<uint8_t*>(rs.x_buf.ptr) + static_cast<size_t>(c0) * kHidden * 2;
                 FprMhcK1aXArgs k1a{call, y_c, r_c, cur_post + c0 * 4, cur_comb + c0 * 16, xn_c, cr};
-                if (kernels.mhc_k1a_x(&k1a) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.mhc_k1a_x(&k1a) != FPR_OK) return fail_op(40, "final_k1a", -1);
                 FprMhcK1bOutArgs k1b{call, xn_c, cur_pre + c0 * 4, static_cast<const float*>(rs.norm_w.ptr),
                                      kRmsEps, x_c, nullptr, cr};
-                if (kernels.mhc_k1b_out(&k1b) != FPR_OK) return FPR_E_CUDA;
+                if (kernels.mhc_k1b_out(&k1b) != FPR_OK) return fail_op(40, "final_k1b", -1);
             }
         }
         cudaStreamSynchronize(st);

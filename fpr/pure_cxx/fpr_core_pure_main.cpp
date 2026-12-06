@@ -217,12 +217,14 @@ int main(int argc, char** argv) {
     // 2. Core + PureMmCoreProxy + ZMQ Server
     fpr::CoreConfig ccfg;
     ccfg.lifecycle.num_spec_tokens = ecfg.spec_k;
+    ccfg.lifecycle.async_mode = false;  // FprEnginePure::dispatch is synchronous; resolve tokens/positions on host
     ccfg.lifecycle.max_model_len = ecfg.max_model_len;
     ccfg.lifecycle.page_tokens = static_cast<int32_t>(geom.page_tokens);
     ccfg.lifecycle.vocab_size = vocab;
     ccfg.lifecycle.images_supported = ecfg.enable_vision;
     ccfg.lifecycle.t0_mono = t0;
     ccfg.lifecycle.log_stats = true;
+    ccfg.check_for_draft_tokens = (ecfg.spec_k > 0);
     ccfg.structured_outputs = false;
     ccfg.engine_index = 0;
 
@@ -230,7 +232,10 @@ int main(int argc, char** argv) {
         fpr::mp::Val tasks = fpr::mp::Val::arr_();
         tasks.a.push_back(fpr::mp::Val::str_("generate"));
         ccfg.static_utilities["get_supported_tasks"] = std::move(tasks);
-        ccfg.static_utilities["phys_sampling_caps"] = fpr::mp::Val::arr_();
+        fpr::mp::Val caps = fpr::mp::Val::arr_();
+        caps.a.push_back(fpr::mp::Val::str_("top_k"));
+        caps.a.push_back(fpr::mp::Val::str_("top_p"));
+        ccfg.static_utilities["phys_sampling_caps"] = std::move(caps);
     }
 
     auto bb = [kv_raw](const fpr::StepPlan& plan, int rank, fpr::StepBatch* out) -> fpr::Status {
