@@ -23,14 +23,6 @@ __device__ __forceinline__ uint4 ptx_ld_stream_v4(const void* p) {
     return r;
 }
 
-__device__ __forceinline__ uint2 ptx_ld_stream_v2(const void* p) {
-    uint2 r;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
-                 : "=r"(r.x), "=r"(r.y)
-                 : "l"(p));
-    return r;
-}
-
 __device__ __forceinline__ uint16_t ptx_cvt_e4m3x2_f32(float a, float b) {
     uint16_t out;
     asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
@@ -437,31 +429,38 @@ __global__ void __launch_bounds__(256, 2) k_ptx_gate_router_top6(
         #pragma unroll
         for (int k = 0; k < 6; ++k) {
             float bv = -1e30f;
+            float bw = 0.0f;
             int bi = -1;
-            int bj = -1;
             #pragma unroll
             for (int j = 0; j < 12; ++j) {
                 if (sel[j] > bv) {
                     bv = sel[j];
+                    bw = sc[j];
                     bi = lane + j * 32;
-                    bj = j;
                 }
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const float ow = __shfl_xor_sync(0xffffffffu, bw, off);
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
                 if (ov > bv || (ov == bv && oi < bi)) {
                     bv = ov;
+                    bw = ow;
                     bi = oi;
                 }
             }
             const int win_lane = bi & 31;
-            const float win_w = __shfl_sync(0xffffffffu, (bj >= 0 && (lane + bj * 32) == bi) ? sc[bj] : 0.0f, win_lane);
-            if (lane == win_lane && bj >= 0) sel[bj] = -1e30f;
+            const int win_j = bi >> 5;
+            if (lane == win_lane) {
+                #pragma unroll
+                for (int j = 0; j < 12; ++j) {
+                    if (j == win_j) sel[j] = -1e30f;
+                }
+            }
             top_id[k] = bi;
-            top_w[k] = win_w;
-            wsum += win_w;
+            top_w[k] = bw;
+            wsum += bw;
         }
         if (lane == 0) {
             const float inv = (wsum > 1e-20f) ? (route_scale / wsum) : 0.0f;

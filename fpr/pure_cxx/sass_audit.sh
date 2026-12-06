@@ -11,13 +11,17 @@ if [ ! -x "$CUOBJDUMP" ]; then
     exit 1
 fi
 
-LIBS=(
-    "$DIST/lib/libfpr_k_moe_x2.so"
-    "$DIST/lib/libfpr_k_c1mega_k7.so"
-    "$DIST/lib/libfpr_k_c1d_k7.so"
-    "$DIST/lib/libfpr_k_dtail.so"
-    "$DIST/lib/libfpr_pure_m1.so"
-)
+if [ "$#" -gt 0 ]; then
+    LIBS=("$@")
+else
+    LIBS=(
+        "$DIST/lib/libfpr_k_moe_x2.so"
+        "$DIST/lib/libfpr_k_c1mega_k7.so"
+        "$DIST/lib/libfpr_k_c1d_k7.so"
+        "$DIST/lib/libfpr_k_dtail.so"
+        "$DIST/lib/libfpr_pure_m1.so"
+    )
+fi
 
 printf "%-28s | %-6s | %-8s | %-8s | %-8s | %-8s | %-8s\n" \
     "LIBRARY" "KERNELS" "QGMMA" "HMMA" "TMA" "DEPBAR" "STL/LDL"
