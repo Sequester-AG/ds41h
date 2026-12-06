@@ -41,6 +41,7 @@
 #include "../kernels/sp_layer/comm_c1_cabi.h"
 #include "../kernels/sp_layer/mhc_cabi.h"
 #include "cuda_ops_pure.h"
+#include "ptx_fused_ops.h"
 #include "deepgemm_pure.h"
 #include "engram_pure.h"
 #include "flashmla_pure.h"
@@ -933,6 +934,8 @@ struct RankState {
     DevBuf hsd_tb_tpos, hsd_tb_tslot;
     DevBuf hsd_tb_tpos_g, hsd_tb_tslot_g;  // views into hsd_meta_slab_d for NT <= 640 (1-DMA decode!)
     DevBuf hsd_tb_bm;        // int32 [4 * S_max, 4040]
+    // Single-launch persistent Hopper PTX C1 verify scratch (part [8][132][4], monotonic bar, Lamport xloc [2][3][8][4][8])
+    DevBuf c1v_part, c1v_bar, c1v_xloc;
     std::vector<int64_t> h_hsd_sampled;
     std::vector<int32_t> h_hsd_num_sampled;
     std::vector<int64_t> h_hsd_drafts;
@@ -2778,7 +2781,13 @@ struct FprEnginePure::Impl {
                 rs.hsd_d_num_splits.alloc(r, (Rdmax + 1) * sizeof(int32_t)) &&
                 rs.hsd_tb_tpos.alloc(r, R * sizeof(int64_t)) &&
                 rs.hsd_tb_tslot.alloc(r, R * sizeof(int64_t)) &&
-                rs.hsd_tb_bm.alloc(r, Tmax * BM_W * sizeof(int32_t));
+                rs.hsd_tb_bm.alloc(r, Tmax * BM_W * sizeof(int32_t)) &&
+                rs.c1v_part.alloc(r, 8 * 132 * 4 * sizeof(float), true) &&
+                rs.c1v_bar.alloc(r, sizeof(uint64_t), true) &&
+                rs.c1v_xloc.alloc(r, 2 * 3 * 8 * 4 * 8 * sizeof(float));
+            if (ok) {
+                cudaMemsetAsync(rs.c1v_xloc.ptr, 0xFF, rs.c1v_xloc.bytes, rs.stream);
+            }
             for (int c = 0; c < kMaxSpecK && ok; ++c) {
                 ok = ok && rs.hsd_d_gath[c].alloc(r, 4 * Nmax * 8 * sizeof(float));
             }
@@ -3856,6 +3865,44 @@ struct FprEnginePure::Impl {
 
         const int32_t* bm_ptr = hp.has_bm ? static_cast<const int32_t*>(rs.hsd_tb_bm.ptr) : nullptr;
         const int64_t bm_stride = (kVocabSize + 31) / 32;
+        static const bool kPtxC1Verify = []() {
+            const char* e = std::getenv("FPR_PURE_PTX_C1_VERIFY");
+            return (e && std::atoi(e) != 0);
+        }();
+        if (kPtxC1Verify && use_c1_vdtail && !hp.has_bm && T <= 8 && n_req <= 4 && rs.c1v_xloc.ptr) {
+            PtxC1VerifyArgs va{};
+            va.logits_bf16 = rs.hsd_v_logits.ptr;
+            va.logits_stride = kVocabShard;
+            va.cache_bf16 = rs.hsd_cache_bf16.ptr;
+            va.cache_stride_0 = static_cast<int64_t>(kMaxSpecK) * kVocabShard;
+            va.cache_stride_1 = kVocabShard;
+            va.vp_logit = static_cast<const float*>(rs.hsd_vp_logit.ptr);
+            va.vp_lse = static_cast<const float*>(rs.hsd_vp_lse.ptr);
+            va.vp_stride = kMaxSpecK;
+            va.draft_tok = static_cast<const int64_t*>(rs.hsd_draft_sampled.ptr);
+            va.cs = static_cast<const int32_t*>(rs.hsd_tb_cs.ptr);
+            va.ce = static_cast<const int32_t*>(rs.hsd_tb_ce.ptr);
+            va.req_idx = static_cast<const int32_t*>(rs.hsd_tb_req_idx.ptr);
+            va.row_req = static_cast<const int32_t*>(rs.hsd_tb_row_req.ptr);
+            va.row_local = static_cast<const int32_t*>(rs.hsd_tb_row_local.ptr);
+            va.pos = static_cast<const int64_t*>(rs.hsd_tb_pos.ptr);
+            va.temp = static_cast<const float*>(rs.hsd_temp.ptr);
+            va.seeds = static_cast<const int64_t*>(rs.hsd_seeds.ptr);
+            va.sampled_out = static_cast<int64_t*>(rs.hsd_sampled.ptr);
+            va.num_sampled_out = static_cast<int32_t*>(rs.hsd_num_sampled.ptr);
+            va.last_out = static_cast<int64_t*>(rs.hsd_last.ptr);
+            va.part_f32 = static_cast<float*>(rs.c1v_part.ptr);
+            va.bar_u64 = static_cast<uint64_t*>(rs.c1v_bar.ptr);
+            for (int j = 0; j < W; ++j) va.xpeers[j] = static_cast<float*>(ranks[j]->c1v_xloc.ptr);
+            va.rank = r;
+            va.world_size = W;
+            va.T = T;
+            va.n_req = n_req;
+            va.n_spec = kMaxSpecK;
+            va.local_vocab = kVocabShard;
+            va.vocab_start = r * kVocabShard;
+            launch_ptx_c1_verify_all(st, va);
+        } else {
         sampler_verify_stats_bf16(static_cast<float*>(rs.hsd_stats.ptr), rs.hsd_v_logits.ptr, kVocabShard,
                                   static_cast<const int64_t*>(rs.hsd_draft_sampled.ptr), T,
                                   static_cast<const int32_t*>(rs.hsd_tb_row_req.ptr),
@@ -3914,6 +3961,7 @@ struct FprEnginePure::Impl {
                               static_cast<const float*>(rs.hsd_g3.ptr), n_req,
                               static_cast<const int32_t*>(rs.hsd_tb_req_idx.ptr),
                               static_cast<const float*>(rs.hsd_temp.ptr), W, st);
+        }
         hmark(2); hadd(1, 1, 2);
 
         // H3. Post-glue (block positions, window slots, FlashMLA indices) + X0 embed + overlapped draft noise/embed
@@ -5705,6 +5753,18 @@ struct FprEnginePure::Impl {
                 // E. Overlapped quant_tok || route2r -> gather_q8 -> deferred Shared Expert + Pre-FFN fmix (side) || gemm12 (st)!
                 mark(8);
                 auto launch_shared_and_ffn_mhc = [&]() {
+                    static const bool kPtxFusedSh = []() {
+                        const char* e = std::getenv("FPR_PURE_PTX_FUSED_SH");
+                        return (e && std::atoi(e) != 0);
+                    }();
+                    if (kPtxFusedSh && lw.sw13_fp8.ptr && lw.sw13_sfb.ptr && lw.sw2_fp8.ptr && lw.sw2_sfb.ptr) {
+                        launch_ptx_shared_expert_fused(side, rs.ag_x.ptr,
+                                                       lw.sw13_fp8.ptr, static_cast<const float*>(lw.sw13_sfb.ptr),
+                                                       lw.sw2_fp8.ptr, static_cast<const float*>(lw.sw2_sfb.ptr),
+                                                       rs.sh_out.ptr, WR);
+                        cudaEventRecord(rs.ev_sh_done, side);
+                        return;
+                    }
                     static const int32_t kShFp8MinT = []() {
                         const char* e = std::getenv("FPR_PURE_SH_FP8_MIN_T");
                         return (e && *e) ? std::atoi(e) : 1536;
@@ -7299,7 +7359,22 @@ struct FprEnginePure::Impl {
                     return fail_op(L, "mhc_pre_ffn", -1);
                 }
 
-                // D. MoE Router
+                // D. MoE Router (single-kernel fused Hopper PTX gate GEMM + Top-6 router when enabled!)
+                static const bool kPtxGateRouter = []() {
+                    const char* e = std::getenv("FPR_PURE_PTX_GATE_ROUTER");
+                    return (e && std::atoi(e) != 0);
+                }();
+                if (kPtxGateRouter && rs.h_img_route_rows.empty()) {
+                    if (launch_ptx_gate_router_top6(st, rs.x_buf.ptr, lw.gate_w.ptr,
+                                                    static_cast<const float*>(lw.gate_b.ptr),
+                                                    static_cast<uint8_t*>(rs.route_row.ptr),
+                                                    nullptr,
+                                                    static_cast<const int32_t*>(rs.ptok_d.ptr),
+                                                    static_cast<const uint8_t*>(rs.valid_d.ptr),
+                                                    R_loc, kRouteScale) != cudaSuccess) {
+                        return fail_op(L, "ptx_gate_router_top6", -1);
+                    }
+                } else {
                 if (!rs.lt.gemm_bf16_tn_f32out(st, R_loc, kNumExperts, kHidden,
                                                rs.x_buf.ptr, kHidden, lw.gate_w.ptr, kHidden,
                                                static_cast<float*>(rs.gate_logits.ptr), kNumExperts)) {
@@ -7312,6 +7387,7 @@ struct FprEnginePure::Impl {
                                        static_cast<const int32_t*>(rs.ptok_d.ptr),
                                        static_cast<const uint8_t*>(rs.valid_d.ptr)) != cudaSuccess) {
                     return fail_op(L, "router_top6", -1);
+                }
                 }
                 if (!rs.h_img_route_rows.empty() && lw.bias_vl.ptr) {
                     if (launch_router_top6(st, static_cast<const float*>(rs.gate_logits.ptr),

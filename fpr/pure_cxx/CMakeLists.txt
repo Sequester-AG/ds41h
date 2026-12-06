@@ -24,6 +24,7 @@ add_library(fpr_pure_m1 SHARED
     engram_pure.cpp
     wcache_pure.cpp
     cuda_ops_pure.cu
+    ptx_fused_ops.cu
 )
 
 target_include_directories(fpr_pure_m1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -31,8 +32,8 @@ target_compile_options(fpr_pure_m1 PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
 )
-# IMPORTANT: Do NOT use --use_fast_math on sampler_cxx.cu or cuda_ops_pure.cu so IEEE-754 math stays exact!
-set_source_files_properties(sampler_cxx.cu cuda_ops_pure.cu PROPERTIES
+# IMPORTANT: Do NOT use --use_fast_math on sampler_cxx.cu, cuda_ops_pure.cu, or ptx_fused_ops.cu so IEEE-754 math stays exact!
+set_source_files_properties(sampler_cxx.cu cuda_ops_pure.cu ptx_fused_ops.cu PROPERTIES
     COMPILE_OPTIONS "-O3;-Xcompiler=-Wall,-Wextra,-Wno-unused-parameter"
 )
 
@@ -129,3 +130,9 @@ target_compile_options(test_m4_libs PRIVATE -O3 -Wall -Wextra)
 add_executable(test_m5_gpu_parity test_m5_gpu_parity.cpp)
 target_link_libraries(test_m5_gpu_parity PRIVATE fpr_pure_m1 CUDA::cudart)
 target_compile_options(test_m5_gpu_parity PRIVATE -O3 -Wall -Wextra)
+
+add_executable(test_ptx_fused test_ptx_fused.cu)
+target_link_libraries(test_ptx_fused PRIVATE fpr_pure_m1 CUDA::cudart CUDA::cublasLt)
+target_compile_options(test_ptx_fused PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
+)

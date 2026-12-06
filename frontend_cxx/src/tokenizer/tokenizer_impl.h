@@ -62,6 +62,8 @@ class Trie {
   std::vector<uint8_t> ebyte_;
   std::vector<uint32_t> enode_;
   uint32_t root_[256] = {};  // child of root per byte (0 = none)
+  uint8_t fast_first_[4] = {};
+  uint8_t fast_first_n_ = 0;  // <= 4 distinct root bytes -> SIMD 32/64B scan fast path
   size_t npat_ = 0;
 };
 

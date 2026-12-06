@@ -6,6 +6,12 @@
 
 #include <oniguruma.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -90,6 +96,27 @@ bool utf8_valid(const char* s0, size_t n) {
   const uint8_t* s = reinterpret_cast<const uint8_t*>(s0);
   size_t i = 0;
   while (i < n) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    while (i + 64 <= n) {
+      __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + i));
+      if (_mm512_movepi8_mask(v) == 0) {
+        i += 64;
+        continue;
+      }
+      break;
+    }
+    if (i >= n) break;
+#elif defined(__AVX2__)
+    while (i + 32 <= n) {
+      __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+      if (_mm256_movemask_epi8(v) == 0) {
+        i += 32;
+        continue;
+      }
+      break;
+    }
+    if (i >= n) break;
+#endif
     if (i + 8 <= n) {
       uint64_t v;
       memcpy(&v, s + i, 8);
@@ -277,12 +304,57 @@ void Trie::build(const std::vector<std::string>& patterns) {
   }
   memset(root_, 0, sizeof(root_));
   const Node& r = nodes_[0];
-  for (uint32_t k = 0; k < r.count; k++) root_[ebyte_[r.first + k]] = enode_[r.first + k];
+  fast_first_n_ = (r.count <= 4) ? uint8_t(r.count) : 0;
+  for (uint32_t k = 0; k < r.count; k++) {
+    uint8_t b = ebyte_[r.first + k];
+    root_[b] = enode_[r.first + k];
+    if (k < 4) fast_first_[k] = b;
+  }
 }
 
 bool Trie::find(const uint8_t* s, size_t n, size_t pos, size_t& start, size_t& end, int32_t& pat) const {
   if (npat_ == 0) return false;
   for (size_t i = pos; i < n; i++) {
+    if (fast_first_n_ > 0) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+      const __m512i b0 = _mm512_set1_epi8(char(fast_first_[0]));
+      const __m512i b1 = _mm512_set1_epi8(char(fast_first_[fast_first_n_ > 1 ? 1 : 0]));
+      const __m512i b2 = _mm512_set1_epi8(char(fast_first_[fast_first_n_ > 2 ? 2 : 0]));
+      const __m512i b3 = _mm512_set1_epi8(char(fast_first_[fast_first_n_ > 3 ? 3 : 0]));
+      while (i + 64 <= n) {
+        __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + i));
+        __mmask64 m = _mm512_cmpeq_epi8_mask(v, b0);
+        if (fast_first_n_ > 1) m |= _mm512_cmpeq_epi8_mask(v, b1);
+        if (fast_first_n_ > 2) m |= _mm512_cmpeq_epi8_mask(v, b2);
+        if (fast_first_n_ > 3) m |= _mm512_cmpeq_epi8_mask(v, b3);
+        if (m) {
+          i += size_t(__builtin_ctzll(m));
+          break;
+        }
+        i += 64;
+      }
+      if (i >= n) return false;
+#elif defined(__AVX2__)
+      const __m256i b0 = _mm256_set1_epi8(char(fast_first_[0]));
+      const __m256i b1 = _mm256_set1_epi8(char(fast_first_[fast_first_n_ > 1 ? 1 : 0]));
+      const __m256i b2 = _mm256_set1_epi8(char(fast_first_[fast_first_n_ > 2 ? 2 : 0]));
+      const __m256i b3 = _mm256_set1_epi8(char(fast_first_[fast_first_n_ > 3 ? 3 : 0]));
+      while (i + 32 <= n) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        __m256i eq = _mm256_cmpeq_epi8(v, b0);
+        if (fast_first_n_ > 1) eq = _mm256_or_si256(eq, _mm256_cmpeq_epi8(v, b1));
+        if (fast_first_n_ > 2) eq = _mm256_or_si256(eq, _mm256_cmpeq_epi8(v, b2));
+        if (fast_first_n_ > 3) eq = _mm256_or_si256(eq, _mm256_cmpeq_epi8(v, b3));
+        uint32_t m = uint32_t(_mm256_movemask_epi8(eq));
+        if (m) {
+          i += size_t(__builtin_ctz(m));
+          break;
+        }
+        i += 32;
+      }
+      if (i >= n) return false;
+#endif
+    }
     uint32_t cur = root_[s[i]];
     if (!cur) continue;
     int32_t best = -1;
@@ -799,9 +871,9 @@ void TokenizerImpl::load(std::string_view tj_text, std::string_view cfg_text) {
     tok_off_[size_t(max_id_ + 1)] = uint32_t(tok_arena_.size());
   }
 
-  // parallelism default
+  // parallelism default (up to 16 threads on high-core servers for fast 64K-128K tokenization)
   {
-    int n = int(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));
+    int n = int(std::min(16u, std::max(1u, std::thread::hardware_concurrency())));
     if (const char* e = getenv("FE_TOKENIZER_THREADS"); e && *e) n = std::max(1, atoi(e));
     parallelism_ = n;
   }
@@ -988,6 +1060,51 @@ inline size_t classify_n(std::string_view seg, std::vector<uint16_t>& cls, std::
   uint16_t* c = cls.data();
   uint32_t* o = boff.data();
   size_t nc = 0, i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  const __m512i ramp16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  while (i + 64 <= n) {
+    __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + i));
+    if (_mm512_movepi8_mask(v) == 0) {
+      const uint32_t base = uint32_t(i);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(o + nc),      _mm512_add_epi32(_mm512_set1_epi32(int(base)),      ramp16));
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(o + nc + 16), _mm512_add_epi32(_mm512_set1_epi32(int(base + 16)), ramp16));
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(o + nc + 32), _mm512_add_epi32(_mm512_set1_epi32(int(base + 32)), ramp16));
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(o + nc + 48), _mm512_add_epi32(_mm512_set1_epi32(int(base + 48)), ramp16));
+      for (size_t k = 0; k < 64; k += 8) {
+        c[nc + k + 0] = asc[s[i + k + 0]]; c[nc + k + 1] = asc[s[i + k + 1]];
+        c[nc + k + 2] = asc[s[i + k + 2]]; c[nc + k + 3] = asc[s[i + k + 3]];
+        c[nc + k + 4] = asc[s[i + k + 4]]; c[nc + k + 5] = asc[s[i + k + 5]];
+        c[nc + k + 6] = asc[s[i + k + 6]]; c[nc + k + 7] = asc[s[i + k + 7]];
+      }
+      nc += 64;
+      i += 64;
+      continue;
+    }
+    break;
+  }
+#elif defined(__AVX2__)
+  const __m256i ramp8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  while (i + 32 <= n) {
+    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+    if (_mm256_movemask_epi8(v) == 0) {
+      const uint32_t base = uint32_t(i);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + nc),      _mm256_add_epi32(_mm256_set1_epi32(int(base)),      ramp8));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + nc + 8),  _mm256_add_epi32(_mm256_set1_epi32(int(base + 8)),  ramp8));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + nc + 16), _mm256_add_epi32(_mm256_set1_epi32(int(base + 16)), ramp8));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + nc + 24), _mm256_add_epi32(_mm256_set1_epi32(int(base + 24)), ramp8));
+      for (size_t k = 0; k < 32; k += 8) {
+        c[nc + k + 0] = asc[s[i + k + 0]]; c[nc + k + 1] = asc[s[i + k + 1]];
+        c[nc + k + 2] = asc[s[i + k + 2]]; c[nc + k + 3] = asc[s[i + k + 3]];
+        c[nc + k + 4] = asc[s[i + k + 4]]; c[nc + k + 5] = asc[s[i + k + 5]];
+        c[nc + k + 6] = asc[s[i + k + 6]]; c[nc + k + 7] = asc[s[i + k + 7]];
+      }
+      nc += 32;
+      i += 32;
+      continue;
+    }
+    break;
+  }
+#endif
   while (i < n) {
     uint8_t b = s[i];
     o[nc] = uint32_t(i);
@@ -1095,19 +1212,50 @@ void TokenizerImpl::bpe_naive(const uint8_t* p, size_t n, std::vector<int32_t>& 
   for (size_t i = 0; i + 1 < m; i++)
     if (!merges_.get(uint32_t(sym[i]), uint32_t(sym[i + 1]), R[i], NI[i])) R[i] = INF;
   while (m > 1) {
+    const size_t npairs = m - 1;
     uint32_t best = INF;
     size_t bi = 0;
-    for (size_t i = 0; i + 1 < m; i++)
+#if defined(__AVX512F__)
+    if (npairs >= 16) {
+      __m512i vmin = _mm512_set1_epi32(int(INF));
+      size_t i = 0;
+      for (; i + 16 <= npairs; i += 16) {
+        vmin = _mm512_min_epu32(vmin, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(R + i)));
+      }
+      best = _mm512_reduce_min_epu32(vmin);
+      for (; i < npairs; ++i)
+        if (R[i] < best) best = R[i];
+      if (best == INF) break;
+      const __m512i vb = _mm512_set1_epi32(int(best));
+      size_t k = 0;
+      for (; k + 16 <= npairs; k += 16) {
+        __mmask16 mm = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(R + k)), vb);
+        if (mm) {
+          bi = k + size_t(__builtin_ctz(mm));
+          goto found_best;
+        }
+      }
+      for (; k < npairs; ++k)
+        if (R[k] == best) {
+          bi = k;
+          goto found_best;
+        }
+    }
+#endif
+    for (size_t i = 0; i < npairs; i++)
       if (R[i] < best) {
         best = R[i];
         bi = i;
       }
     if (best == INF) break;
+#if defined(__AVX512F__)
+  found_best:
+#endif
     sym[bi] = int32_t(NI[bi]);
-    for (size_t k = bi + 1; k + 1 < m; k++) sym[k] = sym[k + 1];
-    for (size_t k = bi + 1; k + 2 < m; k++) {
-      R[k] = R[k + 1];
-      NI[k] = NI[k + 1];
+    if (bi + 2 < m) memmove(sym + bi + 1, sym + bi + 2, (m - bi - 2) * sizeof(int32_t));
+    if (bi + 3 < m) {
+      memmove(R + bi + 1, R + bi + 2, (m - bi - 3) * sizeof(uint32_t));
+      memmove(NI + bi + 1, NI + bi + 2, (m - bi - 3) * sizeof(uint32_t));
     }
     m--;
     if (bi > 0 && !merges_.get(uint32_t(sym[bi - 1]), uint32_t(sym[bi]), R[bi - 1], NI[bi - 1])) R[bi - 1] = INF;
@@ -1335,6 +1483,23 @@ inline size_t advance_chars(const uint8_t* s, size_t n, size_t p, size_t k) {
 size_t Tokenizer::count_chars(std::string_view text) {
   const uint8_t* s = reinterpret_cast<const uint8_t*>(text.data());
   size_t n = text.size(), i = 0, c = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  const __m512i vmask = _mm512_set1_epi8(char(0xC0));
+  const __m512i vcont = _mm512_set1_epi8(char(0x80));
+  for (; i + 64 <= n; i += 64) {
+    __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + i));
+    __mmask64 m = _mm512_cmpneq_epi8_mask(_mm512_and_si512(v, vmask), vcont);
+    c += size_t(__builtin_popcountll(m));
+  }
+#elif defined(__AVX2__)
+  const __m256i vmask = _mm256_set1_epi8(char(0xC0));
+  const __m256i vcont = _mm256_set1_epi8(char(0x80));
+  for (; i + 32 <= n; i += 32) {
+    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+    uint32_t cont = uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v, vmask), vcont)));
+    c += 32 - size_t(__builtin_popcount(cont));
+  }
+#endif
   for (; i + 8 <= n; i += 8) {
     uint64_t v;
     memcpy(&v, s + i, 8);
@@ -1358,6 +1523,30 @@ std::vector<size_t> Tokenizer::split_chunks(std::string_view text, size_t min_ch
     size_t q = 0;
     bool found = false;
     for (size_t j = pb - 1; j + 1 < n;) {  // j: candidate newline (text[q-1]), q = j + 1; pb >= 1
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+      if (j + 65 <= n) {
+        __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + j));
+        __mmask64 m = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('\n')) |
+                      _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('\r'));
+        if (!m) {
+          j += 64;
+          continue;
+        }
+        j += size_t(__builtin_ctzll(m));
+      } else
+#elif defined(__AVX2__)
+      if (j + 33 <= n) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + j));
+        uint32_t m = uint32_t(_mm256_movemask_epi8(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\n')),
+                            _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\r')))));
+        if (!m) {
+          j += 32;
+          continue;
+        }
+        j += size_t(__builtin_ctz(m));
+      } else
+#endif
       if (j + 9 <= n) {
         uint64_t v;
         memcpy(&v, s + j, 8);
