@@ -1166,6 +1166,125 @@ __global__ void k_local_to_global_topk(
     }
 }
 
+__device__ __forceinline__ uint32_t f32_to_ukey(float f) {
+    const uint32_t b = __float_as_uint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0xffffffffu;  // NaN highest
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// 7. Streaming 4-pass 8-bit exact radix top-512 for arbitrarily long rows (>262,144 up to 655K+)
+__global__ void k_radix_topk_512_long(const float* __restrict__ logits,
+                                      int64_t ld_logits,
+                                      const int32_t* __restrict__ lens,
+                                      int32_t* __restrict__ out_topk,
+                                      int32_t rows) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;  // 0..255
+    const int32_t n = lens[r];
+    int32_t* dst = out_topk + static_cast<int64_t>(r) * 512;
+    if (n <= 512) {
+        for (int j = tid; j < 512; j += blockDim.x) dst[j] = (j < n) ? j : -1;
+        return;
+    }
+    const float* row = logits + static_cast<int64_t>(r) * ld_logits;
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int32_t s_need;
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_pos[512];
+
+    if (tid == 0) { s_prefix = 0u; s_mask = 0u; s_need = 512; }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int sh = 24 - 8 * pass;
+        hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t pfx = s_prefix;
+        const uint32_t msk = s_mask;
+        for (int32_t i = tid; i < n; i += blockDim.x) {
+            const uint32_t k = f32_to_ukey(row[i]);
+            if ((k & msk) == pfx) {
+                atomicAdd(&hist[(k >> sh) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t acc = 0;
+            int32_t need = s_need;
+            int32_t chosen = 0;
+            for (int d = 255; d >= 0; --d) {
+                int32_t c = static_cast<int32_t>(hist[d]);
+                if (acc + c >= need) {
+                    chosen = d;
+                    s_need = need - acc;
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = pfx | (static_cast<uint32_t>(chosen) << sh);
+            s_mask = msk | (0xffu << sh);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    // First collect strictly greater than thresh
+    for (int32_t i = tid; i < n; i += blockDim.x) {
+        if (f32_to_ukey(row[i]) > thresh) {
+            int32_t slot = atomicAdd(&s_cnt, 1);
+            if (slot < 512) s_pos[slot] = i;
+        }
+    }
+    __syncthreads();
+    // Fill remaining ties == thresh (lowest positions first via chunked scan)
+    const int32_t gt_cnt = s_cnt;
+    if (gt_cnt < 512) {
+        if (tid == 0) {
+            int32_t cur = gt_cnt;
+            for (int32_t i = 0; i < n && cur < 512; ++i) {
+                if (f32_to_ukey(row[i]) == thresh) {
+                    s_pos[cur++] = i;
+                }
+            }
+            s_cnt = cur;
+        }
+    }
+    __syncthreads();
+
+    // Bitonic sort 512 positions ascending
+    for (int j = tid; j < 512; j += blockDim.x) {
+        if (j >= s_cnt) s_pos[j] = 0x7fffffff;
+    }
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int idx = tid; idx < 512; idx += blockDim.x) {
+                const int ixj = idx ^ j;
+                if (ixj > idx) {
+                    const int32_t a = s_pos[idx];
+                    const int32_t b = s_pos[ixj];
+                    const bool asc = ((idx & k) == 0);
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        s_pos[idx] = b;
+                        s_pos[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int j = tid; j < 512; j += blockDim.x) {
+        int32_t p = s_pos[j];
+        dst[j] = (p == 0x7fffffff) ? -1 : p;
+    }
+}
+
 }  // namespace
 
 cudaError_t launch_build_cos_sin_c0(cudaStream_t stream, float* cos_sin_f32, int32_t max_pos) {
@@ -1278,6 +1397,17 @@ cudaError_t launch_local_to_global_topk(cudaStream_t stream,
     k_local_to_global_topk<<<R, 256, 0, stream>>>(
         local_topk, block_table, ld_bt, seq_of_row, comp_len,
         global_out, topk_len_out, R, topk, rpp);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_radix_topk_512_long(cudaStream_t stream,
+                                       const float* logits,
+                                       int64_t ld_logits,
+                                       const int32_t* lens,
+                                       int32_t* out_topk,
+                                       int32_t rows) {
+    if (rows <= 0) return cudaSuccess;
+    k_radix_topk_512_long<<<rows, 256, 0, stream>>>(logits, ld_logits, lens, out_topk, rows);
     return cudaGetLastError();
 }
 

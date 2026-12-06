@@ -1984,34 +1984,44 @@ struct FprEnginePure::Impl {
                         da.ld_out = ld_out;
                         if (kernels.idx_f8_logits_dense(&da) != FPR_OK) return fail_op(L, "L_line_1969", -1);
 
-                        FprIdx2fTopkBlockMaxArgs bma{};
-                        bma.call = call;
-                        bma.logits = static_cast<const float*>(rs.idx_logits_f32.ptr);
-                        bma.ld_logits = ld_out;
-                        bma.lens = clen_d + row0;
-                        bma.rows = rc;
-                        bma.out = static_cast<float*>(rs.idx_bmax_f32.ptr);
-                        bma.ld_out = nblocks;
-                        bma.max_len = max_clen;
-                        if (kernels.idx_topk_block_max(&bma) != FPR_OK) return fail_op(L, "L_line_1980", -1);
+                        if (nblocks <= 32768) {
+                            FprIdx2fTopkBlockMaxArgs bma{};
+                            bma.call = call;
+                            bma.logits = static_cast<const float*>(rs.idx_logits_f32.ptr);
+                            bma.ld_logits = ld_out;
+                            bma.lens = clen_d + row0;
+                            bma.rows = rc;
+                            bma.out = static_cast<float*>(rs.idx_bmax_f32.ptr);
+                            bma.ld_out = nblocks;
+                            bma.max_len = max_clen;
+                            if (kernels.idx_topk_block_max(&bma) != FPR_OK) return fail_op(L, "idx_topk.block_max", -1);
 
-                        FprIdx2fTopkTopkArgs tka{};
-                        tka.call = call;
-                        tka.logits = static_cast<const float*>(rs.idx_logits_f32.ptr);
-                        tka.ld_logits = ld_out;
-                        tka.lens = clen_d + row0;
-                        tka.bmax = static_cast<const float*>(rs.idx_bmax_f32.ptr);
-                        tka.ld_bmax = nblocks;
-                        tka.nblocks = nblocks;
-                        tka.out = static_cast<int32_t*>(rs.idx_local_topk.ptr) + static_cast<size_t>(row0) * 512;
-                        tka.ld_out = 512;
-                        tka.cblk = nullptr;
-                        tka.ld_cblk = 0;
-                        tka.k = 512;
-                        tka.slow = static_cast<int32_t*>(rs.idx_slow_cnt.ptr);
-                        tka.stop = 0;
-                        tka.rows = rc;
-                        if (kernels.idx_topk_topk(&tka) != FPR_OK) return fail_op(L, "L_line_1998", -1);
+                            FprIdx2fTopkTopkArgs tka{};
+                            tka.call = call;
+                            tka.logits = static_cast<const float*>(rs.idx_logits_f32.ptr);
+                            tka.ld_logits = ld_out;
+                            tka.lens = clen_d + row0;
+                            tka.bmax = static_cast<const float*>(rs.idx_bmax_f32.ptr);
+                            tka.ld_bmax = nblocks;
+                            tka.nblocks = nblocks;
+                            tka.out = static_cast<int32_t*>(rs.idx_local_topk.ptr) + static_cast<size_t>(row0) * 512;
+                            tka.ld_out = 512;
+                            tka.cblk = nullptr;
+                            tka.ld_cblk = 0;
+                            tka.k = 512;
+                            tka.slow = static_cast<int32_t*>(rs.idx_slow_cnt.ptr);
+                            tka.stop = 0;
+                            tka.rows = rc;
+                            if (kernels.idx_topk_topk(&tka) != FPR_OK) return fail_op(L, "idx_topk.topk", -1);
+                        } else {
+                            // Streaming exact radix top-512 for long contexts > 262,144 tokens (up to 655K+)
+                            if (launch_radix_topk_512_long(st, static_cast<const float*>(rs.idx_logits_f32.ptr),
+                                                           ld_out, clen_d + row0,
+                                                           static_cast<int32_t*>(rs.idx_local_topk.ptr) + static_cast<size_t>(row0) * 512,
+                                                           rc) != cudaSuccess) {
+                                return fail_op(L, "radix_topk_512_long", -1);
+                            }
+                        }
                     }
                     if (launch_local_to_global_topk(st, static_cast<const int32_t*>(rs.idx_local_topk.ptr),
                                                     static_cast<const int32_t*>(rs.bt_d.ptr), ld_bt,

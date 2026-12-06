@@ -241,4 +241,12 @@ cudaError_t launch_local_to_global_topk(cudaStream_t stream,
                                         int32_t topk,
                                         int32_t rpp);
 
+// Streaming 4-pass radix exact top-512 fallback for arbitrarily long rows (>262,144 positions, up to 655K+).
+cudaError_t launch_radix_topk_512_long(cudaStream_t stream,
+                                       const float* logits,
+                                       int64_t ld_logits,
+                                       const int32_t* lens,
+                                       int32_t* out_topk,
+                                       int32_t rows);
+
 }  // namespace fpr::pure
