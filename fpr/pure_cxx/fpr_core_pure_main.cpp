@@ -145,8 +145,10 @@ int main(int argc, char** argv) {
     ecfg.dg_cache_dir = env_or("FPR_DG_CACHE_DIR", "/data/claude-ds/r8_stage/cache/deepgemm/cache");
     ecfg.max_model_len = std::atoll(env_or("FPR_MAX_MODEL_LEN", "655360").c_str());
     ecfg.max_seqs = std::atoi(env_or("NATIVE_SEATS", env_or("MAX_SEQS", "256")).c_str());
-    ecfg.spec_k = std::atoi(env_or("FPR_SPEC_K", "0").c_str());
-    int64_t max_batched_tokens = std::atoll(env_or("MAX_BATCHED_TOKENS", "25856").c_str());
+    ecfg.spec_k = std::atoi(env_or("FPR_SPEC_K", "3").c_str());
+    const int64_t prefill_cap = std::atoll(env_or("PREFILL_CAP", "8192").c_str());
+    ecfg.max_rows_per_rank = static_cast<int32_t>(prefill_cap + 512);
+    int64_t max_batched_tokens = std::atoll(env_or("MAX_BATCHED_TOKENS", "34048").c_str());
     bool self_check = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -198,7 +200,11 @@ int main(int argc, char** argv) {
     geom.spec_k = ecfg.spec_k;
     geom.draft_window_tokens = ecfg.spec_k;
     geom.max_seqs = ecfg.max_seqs;
-    geom.state_pool_slots = ecfg.max_seqs;
+    geom.max_seqs_per_rank = (ecfg.max_seqs + ecfg.world_size - 1) / ecfg.world_size;
+    geom.state_pool_slots = std::atoll(env_or("STATE_SLOTS", "320").c_str());
+    geom.max_prefill_tokens_per_rank = prefill_cap;
+    geom.max_rows_per_rank = ecfg.max_rows_per_rank;
+    geom.max_tail_rows_per_rank = std::atoll(env_or("ENG_MAX_TAIL_ROWS", "1536").c_str());
     geom.window_pool_bytes = engine->win_pages_per_rank() * 817344LL;
     geom.kv_bytes_per_rank = engine->kv_pages_per_rank() * 116928LL +
                              geom.window_pool_bytes +
@@ -212,6 +218,23 @@ int main(int argc, char** argv) {
 
     fpr::CostParams cost;
     fpr::SchedConfig scfg;
+    scfg.max_waiting_admit_per_step = std::max<int64_t>(64, ecfg.max_seqs);
+    scfg.prefill_floor_us = 600000.0;
+    scfg.cp_prefill = (env_or("FPR_CP_PREFILL", "1") != "0");
+    scfg.cp_min = std::atoll(env_or("FPR_CP_MIN", "2048").c_str());
+    scfg.cp_force_min = std::atoll(env_or("FPR_CP_FORCE_MIN", "16384").c_str());
+    scfg.cp_force_room_frac = 1.0;
+    scfg.cp_force_decode_steps = 0;
+    scfg.cp_force_order = "tiered";
+    scfg.cp_force_srpt_min_left = 131072;
+    scfg.mixed_target_tokens = prefill_cap * ecfg.world_size;
+    scfg.mixed_target_fill = true;
+    scfg.mixed_target_wait_s = 0.0;
+    scfg.mixed_target_full_wait_s = 0.0;
+    scfg.mixed_min_decode_steps = 6;
+    scfg.backlog_drain_wait_s = 10.0;
+    scfg.bucket_aware = true;
+    scfg.decode_buckets = env_or("FPR_DECODE_BUCKETS", "4:8:16:32:48:64:96:112:128:160:192:224:256:320:384:512");
     auto rs = std::make_unique<fpr::RankScheduler>(geom, cost, scfg, std::move(kv));
 
     // 2. Core + PureMmCoreProxy + ZMQ Server

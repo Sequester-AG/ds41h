@@ -50,6 +50,28 @@ target_include_directories(fpr_dg_pure PRIVATE
 target_link_libraries(fpr_dg_pure PRIVATE fpr_pure_m1 CUDA::cuda_driver)
 target_compile_options(fpr_dg_pure PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 
+# Pure C-ABI W4A8/W4A16 Prefill MoE (ds41h moe_route.cu + moe_prefill.cu — ZERO libtorch / ZERO Python!)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../ds41h/kernels/moe_prefill.cu" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../ds41h/kernels/moe_route.cu")
+    add_library(fpr_k_moe_prefill SHARED
+        moe_route_pure.cu
+        moe_prefill_pure_cabi.cu
+    )
+    target_include_directories(fpr_k_moe_prefill BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/moe_prefill_shim
+    )
+    target_include_directories(fpr_k_moe_prefill PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../engine/mixed_cxx
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../ds41h/kernels
+    )
+    set_target_properties(fpr_k_moe_prefill PROPERTIES CUDA_ARCHITECTURES 90a)
+    target_compile_options(fpr_k_moe_prefill PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 -std=c++17 --expt-relaxed-constexpr -Xcompiler=-fPIC>
+    )
+    target_link_libraries(fpr_k_moe_prefill PRIVATE CUDA::cudart CUDA::cuda_driver)
+endif()
+
 # Pure C-ABI FlashMLA SM90a + SMXX library (ZERO Python, ZERO libtorch!)
 set(FLASHMLA_CSRC "" CACHE PATH "Path to FlashMLA/csrc directory")
 if(FLASHMLA_CSRC AND EXISTS "${FLASHMLA_CSRC}/params.h")

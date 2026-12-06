@@ -23,8 +23,10 @@
 // that slice, so the all-reduces are per-CTA exchanges (CTA c of every GPU), no grid barrier. Grid-level dependencies
 // are monotonic counters (release / acquire): z complete (wo_a -> wo_b), the boundary's sums of squares (-> RMSNorm),
 // the router partials (-> top-6), and per expert h (GEMM1 -> GEMM2).
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#endif
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
@@ -33,7 +35,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#include <initializer_list>
+#include "c1mega_cabi.h"
+#endif
 
 #ifndef C1M_NCW
 #define C1M_NCW 8
@@ -4726,6 +4734,7 @@ static_assert(smem_of<false>() <= 227 * 1024 && smem_of<true>() <= 227 * 1024, "
 }  // namespace c1m
 
 // ------------------------------------------------------------------------------------------------ host
+#ifndef FPR_PURE_CABI
 using namespace c1m;
 static const uint8_t* u8(const torch::Tensor& t) { return (const uint8_t*)t.data_ptr(); }
 template <typename T>
@@ -5259,3 +5268,354 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
   });
 }
+#else  // FPR_PURE_CABI
+
+using namespace c1m;
+
+static unsigned long long g_c_attr[2] = {0, 0};
+
+static PFN_cuTensorMapEncodeTiled_v12000 c_encode_fn() {
+  static PFN_cuTensorMapEncodeTiled_v12000 fn = nullptr;
+  if (!fn) {
+    cudaDriverEntryPointQueryResult q;
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", (void**)&fn, 12000, cudaEnableDefault, &q) != cudaSuccess)
+      fn = nullptr;
+  }
+  return fn;
+}
+
+static bool c_enc(CUtensorMap* m, CUtensorMapDataType ty, const void* p, std::initializer_list<uint64_t> dims,
+                  std::initializer_list<uint64_t> strides, std::initializer_list<uint32_t> box, bool swz) {
+  auto fn = c_encode_fn();
+  if (!fn || !p) return false;
+  cuuint64_t d[5], st[4];
+  cuuint32_t b[5], es[5] = {1, 1, 1, 1, 1};
+  int r = 0, k = 0, q = 0;
+  for (auto x : dims) d[r++] = x;
+  for (auto x : strides) st[k++] = x;
+  for (auto x : box) b[q++] = x;
+  if (k != r - 1 || q != r) return false;
+  return fn(m, ty, r, const_cast<void*>(p), d, st, b, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+            swz ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+static int c1m_c_info(const void* vp) {
+  auto* p = const_cast<FprC1mInfoArgs*>(static_cast<const FprC1mInfoArgs*>(vp));
+  if (!p) return FPR_E_ARG;
+  p->args_bytes = (int64_t)sizeof(Args);
+  p->tm_n = (int64_t)TM_N;
+  p->stg_bytes = (int64_t)STG_BYTES;
+  p->nrm = (int64_t)NRM;
+  p->cnt_n = (int64_t)C_N;
+  int64_t lam = 0;
+#ifdef C1M_RTL
+  lam |= 1;
+#endif
+#ifdef C1M_QAL
+  lam |= 2;
+#endif
+#ifdef C1M_ZL
+  lam |= 4;
+#endif
+#ifdef C1M_RKS
+  lam |= 8;
+#endif
+#ifdef C1M_CML
+  lam |= 16;
+#endif
+  p->lamport = lam;
+  p->smem_full = (int64_t)smem_of<true>();
+#ifdef C1M_HAS_PHASES
+  p->has_phases = 1;
+#else
+  p->has_phases = 0;
+#endif
+#if defined(C1M_FN_FRAG) || defined(C1M_FN_FRAG2)
+  p->fn_frag = 1;
+#else
+  p->fn_frag = 0;
+#endif
+#ifdef C1M_WQKV_F8BF
+  p->wqkv_f8bf = 1;
+#else
+  p->wqkv_f8bf = 0;
+#endif
+#ifdef C1M_FIX_AMODE
+  p->fixed_amode = C1M_FIX_AMODE;
+#else
+  p->fixed_amode = -1;
+#endif
+#ifdef C1M_FIX_B16
+  p->fixed_b16 = C1M_FIX_B16;
+#else
+  p->fixed_b16 = -1;
+#endif
+  p->ne = NE;
+  p->topk = TOPK;
+#ifdef C1S_CLS
+  p->cls = C1S_CLS;
+#else
+  p->cls = 0;
+#endif
+  return FPR_OK;
+}
+
+static int c1m_c_maps(const void* vp) {
+  const auto* p = static_cast<const FprC1mMapsArgs*>(vp);
+  if (!p || !p->out_maps || p->out_bytes < (int64_t)(TM_N * 128)) return FPR_E_ARG;
+  if (p->device >= 0) {
+    cudaSetDevice(p->device);
+    if (p->device < 64 && !((g_c_attr[1] >> p->device) & 1ULL)) {
+      if (cudaFuncSetAttribute(k_layer<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_of<true>()) == cudaSuccess)
+        g_c_attr[1] |= 1ULL << p->device;
+    }
+  }
+  memset(p->out_maps, 0, (size_t)TM_N * 128);
+  CUtensorMap* m = static_cast<CUtensorMap*>(p->out_maps);
+  const auto U8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;
+  const auto U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16;
+  bool ok = true;
+  if (p->woa) ok &= c_enc(m + TM_WOA, U8, p->woa, {128, 2048, 32}, {4096, 128}, {128, 16, 8}, true);
+  if (p->wob) {
+    const uint64_t wc = p->wob_cols > 0 ? (uint64_t)p->wob_cols : 8192ull;
+    ok &= c_enc(m + TM_WOB, U8, p->wob, {128, 5120, wc / 128}, {wc, 128}, {128, 16, 8}, true);
+  }
+  if (p->wqkv16) ok &= c_enc(m + TM_WQKV16, U16, p->wqkv16, {64, 1792, 80}, {10240, 128}, {64, 16, 8}, true);
+  if (p->woaT16) ok &= c_enc(m + TM_WOA16, U16, p->woaT16, {1024, 4096, 8}, {2048, 4096ull * 2048}, {16, 256, 1}, false);
+  if (p->wob16) ok &= c_enc(m + TM_WOB16, U16, p->wob16, {64, 5120, 128}, {16384, 128}, {64, 16, 8}, true);
+  if (p->wqkv) ok &= c_enc(m + TM_WQKV, U8, p->wqkv, {128, 1792, 40}, {5120, 128}, {128, 16, 8}, true);
+  if (p->wqb && p->wqb_is_packed) {
+    const uint64_t cs = (uint64_t)p->wqb_stride0;
+    ok &= c_enc(m + TM_WQB, U8, p->wqb, {256, 16, 4, 64, 10}, {256, 4096, 16448, cs}, {256, 8, 4, 1, 2}, false);
+    ok &= c_enc(m + TM_WQB8S, U8, static_cast<const uint8_t*>(p->wqb) + 16384, {16, 64, 10}, {16448, cs}, {16, 1, 2}, false);
+  } else if (p->wqb) {
+    ok &= c_enc(m + TM_WQB, U8, p->wqb, {128, 8192, 10}, {1280, 128}, {128, 64, 2}, true);
+  }
+  if (p->sw13) ok &= c_enc(m + TM_SW13, U8, p->sw13, {128, 576, 40, 2}, {5120, 128, 576ull * 5120}, {128, 16, 4, 2}, true);
+  if (p->sw13_16) ok &= c_enc(m + TM_SW13_16, U16, p->sw13_16, {64, 576, 80, 2}, {10240, 128, 576ull * 10240}, {64, 16, 4, 2}, true);
+  if (p->sw2_16) ok &= c_enc(m + TM_SW2_16, U16, p->sw2_16, {64, 5120, 9}, {1152, 128}, {64, 16, 5}, true);
+#ifdef C1M_QGMMA
+  if (p->w13) ok &= c_enc(m + TM_W13, U8, p->w13, {128, 576, 20, 768}, {2560, 128, 576ull * 2560}, {128, 32, 2, 2}, true);
+  if (p->s13) ok &= c_enc(m + TM_S13, U8, p->s13, {160, 576, 768}, {160, 576ull * 160}, {16, 32, 2}, false);
+#else
+#ifndef C1M_W13KB
+#define C1M_W13KB 4
+#endif
+  if (p->w13) ok &= c_enc(m + TM_W13, U8, p->w13, {128, 576, 20, 768}, {2560, 128, 576ull * 2560}, {128, 16, C1M_W13KB, 2}, true);
+  if (p->s13) ok &= c_enc(m + TM_S13, U8, p->s13, {160, 576, 768}, {160, 576ull * 160}, {32, 16, 2}, false);
+#endif
+  if (p->fn && p->fn_is_frag2) {
+    ok &= c_enc(m + TM_FN32, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, p->fn, {192, 2, 2, 4, 160}, {768, 1536, 3072, 12288}, {192, 2, 1, 4, 1}, false);
+  }
+  if (p->afn && p->afn_is_frag2) {
+    ok &= c_enc(m + TM_AFN32, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, p->afn, {192, 2, 2, 4, 160}, {768, 1536, 3072, 12288}, {192, 2, 1, 4, 1}, false);
+  }
+  if (p->woa8) {
+    const uint64_t cs = (uint64_t)p->woa8_stride0;
+    ok &= c_enc(m + TM_WOA8, U8, p->woa8, {256, 16, 4, 16, 32}, {256, 4096, 16448, cs}, {256, 2, 4, 1, 4}, false);
+    ok &= c_enc(m + TM_WOA8S, U8, static_cast<const uint8_t*>(p->woa8) + 16384, {16, 16, 32}, {16448, cs}, {16, 1, 4}, false);
+  }
+  if (p->wob8) {
+    const uint64_t cs = (uint64_t)p->wob8_stride0;
+    ok &= c_enc(m + TM_WOB8, U8, p->wob8, {256, 16, 4, 40, 16}, {256, 4096, 16448, cs}, {256, 2, 4, 1, 4}, false);
+    ok &= c_enc(m + TM_WOB8S, U8, static_cast<const uint8_t*>(p->wob8) + 16384, {16, 40, 16}, {16448, cs}, {16, 1, 4}, false);
+  }
+  if (p->gate16) {
+    ok &= c_enc(m + TM_GATE16, U16, p->gate16, {16, 384, 320}, {10240, 32}, {16, 192, 1}, false);
+  }
+  return ok ? FPR_OK : FPR_E_CUDA;
+}
+
+static int c1m_c_pack_layer(const void* vp) {
+  const auto* p = static_cast<const FprC1mPackLayerArgs*>(vp);
+  if (!p || !p->out_args || p->out_bytes < (int64_t)sizeof(Args) || p->NR < 1 || p->NR > NRM) return FPR_E_ARG;
+  Args a{};
+  a.rank = p->rank;
+  a.NR = p->NR;
+  a.mode = 0;
+  a.og = static_cast<const bf16*>(p->in_ptrs[0]);
+  a.X = static_cast<const bf16*>(p->in_ptrs[1]);
+  a.apost = static_cast<const float*>(p->in_ptrs[2]);
+  a.acomb = static_cast<const float*>(p->in_ptrs[3]);
+  a.apre = static_cast<const float*>(p->in_ptrs[4]);
+  a.woa = static_cast<const uint8_t*>(p->wt_ptrs[0]);
+  a.woa_s = static_cast<const uint8_t*>(p->wt_ptrs[1]);
+  a.wob = static_cast<const uint8_t*>(p->wt_ptrs[2]);
+  a.wob_s = static_cast<const uint8_t*>(p->wt_ptrs[3]);
+  a.fn = static_cast<const float*>(p->wt_ptrs[4]);
+  a.wob_k0 = p->wob_is_quarter ? 0 : 16 * p->rank;
+  a.wob_sst = p->wob_is_quarter ? 64 : 256;
+  a.wob_sc0 = p->wob_is_quarter ? 0 : 64 * p->rank;
+  a.fscale = static_cast<const float*>(p->wt_ptrs[5]);
+  a.fbase = static_cast<const float*>(p->wt_ptrs[6]);
+  a.nw = static_cast<const float*>(p->wt_ptrs[7]);
+  a.gate_w = static_cast<const bf16*>(p->wt_ptrs[8]);
+  a.gate_b = static_cast<const float*>(p->wt_ptrs[9]);
+  a.sw13 = static_cast<const uint8_t*>(p->wt_ptrs[10]);
+  a.sw13_s = static_cast<const uint8_t*>(p->wt_ptrs[11]);
+  a.sw2 = static_cast<const uint8_t*>(p->wt_ptrs[12]);
+  a.sw2_s = static_cast<const uint8_t*>(p->wt_ptrs[13]);
+  a.w13 = static_cast<const uint8_t*>(p->wt_ptrs[14]);
+  a.s13 = static_cast<const uint8_t*>(p->wt_ptrs[15]);
+  a.w2 = static_cast<const uint8_t*>(p->wt_ptrs[16]);
+  a.s2 = static_cast<const uint8_t*>(p->wt_ptrs[17]);
+  a.norm_eps = p->norm_eps;
+  a.hc_eps = p->hc_eps;
+  a.hc_iters = p->hc_iters;
+  a.route_scale = p->route_scale;
+  a.y = static_cast<bf16*>(p->out_ptrs[0]);
+  a.xm2 = static_cast<bf16*>(p->out_ptrs[1]);
+  a.fout = static_cast<bf16*>(p->out_ptrs[2]);
+  a.ptok = static_cast<int*>(p->out_ptrs[3]);
+  a.fpre = static_cast<float*>(p->out_ptrs[4]);
+  a.fpost = static_cast<float*>(p->out_ptrs[5]);
+  a.fcomb = static_cast<float*>(p->out_ptrs[6]);
+  a.logits = static_cast<float*>(p->out_ptrs[7]);
+  a.ids = static_cast<int*>(p->out_ptrs[8]);
+  a.wts = static_cast<float*>(p->out_ptrs[9]);
+  a.moe_out = static_cast<bf16*>(p->out_ptrs[10]);
+  a.z = static_cast<bf16*>(p->scr_ptrs[0]);
+  a.inb = static_cast<bf16*>(p->scr_ptrs[1]);
+  a.ssp = static_cast<float*>(p->scr_ptrs[2]);
+  a.mixp = static_cast<float*>(p->scr_ptrs[3]);
+  a.rtp = static_cast<float*>(p->scr_ptrs[4]);
+  a.shp = static_cast<float*>(p->scr_ptrs[5]);
+  a.hsh = static_cast<bf16*>(p->scr_ptrs[6]);
+  a.hmax = static_cast<float*>(p->scr_ptrs[7]);
+  a.himg = static_cast<__half*>(p->scr_ptrs[8]);
+  a.cnt = static_cast<unsigned*>(p->scr_ptrs[9]);
+  a.tick = static_cast<unsigned*>(p->scr_ptrs[10]);
+  a.tm = static_cast<const CUtensorMap*>(p->scr_ptrs[11]);
+  for (int s = 0; s < W; ++s) {
+    a.ar1[s] = static_cast<float*>(p->ar1[s]);
+    a.ar2[s] = static_cast<bf16*>(p->ar2[s]);
+    a.rdy[s] = static_cast<unsigned*>(p->rdy[s]);
+    a.stg[s] = static_cast<uint8_t*>(p->stg[s]);
+    if (p->amode == 1) {
+      a.qall[s] = static_cast<bf16*>(p->qall[s]);
+      a.ogl[s] = static_cast<bf16*>(p->ogl[s]);
+    }
+  }
+  a.tim = nullptr;
+  a.xin = static_cast<const bf16*>(p->fin_ptrs[0]);
+  a.rsin = static_cast<const bf16*>(p->fin_ptrs[1]);
+  a.pin = static_cast<const float*>(p->fin_ptrs[2]);
+  a.cin = static_cast<const float*>(p->fin_ptrs[3]);
+  a.lin = static_cast<const float*>(p->fin_ptrs[4]);
+  a.pos = static_cast<const long long*>(p->fin_ptrs[5]);
+  a.own = static_cast<const long long*>(p->fin_ptrs[6]);
+  a.si = static_cast<const int*>(p->fin_ptrs[7]);
+  a.sl = static_cast<const int*>(p->fin_ptrs[8]);
+  a.ti = static_cast<const int*>(p->fin_ptrs[9]);
+  a.tl = static_cast<const int*>(p->fin_ptrs[10]);
+  a.afn = static_cast<const float*>(p->fw_ptrs[0]);
+  a.ascale = static_cast<const float*>(p->fw_ptrs[1]);
+  a.abase = static_cast<const float*>(p->fw_ptrs[2]);
+  a.anw = static_cast<const float*>(p->fw_ptrs[3]);
+  a.wqkv = static_cast<const uint8_t*>(p->fw_ptrs[4]);
+  a.wqkv_s = static_cast<const uint8_t*>(p->fw_ptrs[5]);
+  a.q_norm = static_cast<const float*>(p->fw_ptrs[6]);
+  a.kv_norm = static_cast<const float*>(p->fw_ptrs[7]);
+  a.wqb = static_cast<const uint8_t*>(p->fw_ptrs[8]);
+  a.wqb_s = static_cast<const uint8_t*>(p->fw_ptrs[9]);
+  a.sink = static_cast<const float*>(p->fw_ptrs[10]);
+  a.cos_sin = static_cast<const float*>(p->fw_ptrs[11]);
+  a.Xo = static_cast<bf16*>(p->fo_ptrs[0]);
+  a.ain = static_cast<bf16*>(p->fo_ptrs[1]);
+  a.apre_o = static_cast<float*>(p->fo_ptrs[2]);
+  a.apost_o = static_cast<float*>(p->fo_ptrs[3]);
+  a.acomb_o = static_cast<float*>(p->fo_ptrs[4]);
+  a.qakv = static_cast<bf16*>(p->fo_ptrs[5]);
+  a.qrout = static_cast<bf16*>(p->fo_ptrs[6]);
+  a.kvout = static_cast<bf16*>(p->fo_ptrs[7]);
+  a.q = static_cast<bf16*>(p->fo_ptrs[8]);
+  a.o = static_cast<bf16*>(p->fo_ptrs[9]);
+  a.ssp_a = static_cast<float*>(p->fscr_ptrs[0]);
+  a.mixp_a = static_cast<float*>(p->fscr_ptrs[1]);
+  a.apart = static_cast<float*>(p->fscr_ptrs[2]);
+  a.aml = static_cast<float*>(p->fscr_ptrs[3]);
+  auto sh = [](int32_t bs) -> int { int s = 0; while ((1 << s) < bs) ++s; return s; };
+  a.win = static_cast<uint8_t*>(p->win);
+  a.win_stride = p->win_stride;
+  a.win_shift = sh(p->win_bs > 0 ? p->win_bs : 32);
+  a.comp = static_cast<const uint8_t*>(p->comp);
+  a.comp_stride = p->comp_stride;
+  a.comp_shift = p->comp ? sh(p->comp_bs > 0 ? p->comp_bs : 128) : 0;
+  a.attn_eps = p->attn_eps;
+  a.scale_log2 = (float)((double)p->softmax_scale * 1.4426950408889634);
+  a.do_insert = p->do_insert;
+  a.amode = p->amode;
+  a.owner = p->owner;
+  a.si_rs = p->si_rs > 0 ? p->si_rs : 128;
+  a.ti_rs = p->ti_rs > 0 ? p->ti_rs : 512;
+  a.wqkv16 = static_cast<const bf16*>(p->wqkv16);
+  a.woaT16 = static_cast<const bf16*>(p->woaT16);
+  a.wob16 = static_cast<const bf16*>(p->wob16);
+  a.sw13_16 = static_cast<const bf16*>(p->sw13_16);
+  a.sw2_16 = static_cast<const bf16*>(p->sw2_16);
+  a.wqb8 = p->wqb8;
+  a.woa8 = p->woa8;
+  a.wob8 = p->wob8;
+  a.ix = p->ix;
+  a.eg = p->eg;
+  a.aout = static_cast<bf16*>(p->aout);
+  a.push_topk = p->push_topk;
+  a.rkp = static_cast<float*>(p->rkp);
+  memcpy(p->out_args, &a, sizeof(Args));
+  return FPR_OK;
+}
+
+template <bool FULL>
+static int c_launch(const Args* al, int nly, int dev, cudaStream_t stream) {
+  constexpr size_t SM = smem_of<FULL>();
+  if (dev < 0 || dev >= 64) return FPR_E_ARG;
+  if (!((g_c_attr[FULL] >> dev) & 1ULL)) {
+    if (cudaFuncSetAttribute(k_layer<FULL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM) != cudaSuccess)
+      return FPR_E_CUDA;
+    g_c_attr[FULL] |= 1ULL << dev;
+  }
+#ifdef C1S_CLS
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(NCTA);
+  cfg.blockDim = dim3(THR);
+  cfg.dynamicSmemBytes = SM;
+  cfg.stream = stream;
+  cudaLaunchAttribute cat[1];
+  cat[0].id = cudaLaunchAttributeClusterDimension;
+  cat[0].val.clusterDim.x = C1S_CLS;
+  cat[0].val.clusterDim.y = 1;
+  cat[0].val.clusterDim.z = 1;
+  cfg.attrs = cat;
+  cfg.numAttrs = 1;
+  if (cudaLaunchKernelEx(&cfg, k_layer<FULL>, al, nly) != cudaSuccess) return FPR_E_CUDA;
+#else
+  k_layer<FULL><<<NCTA, THR, SM, stream>>>(al, nly);
+#endif
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+
+static int c1m_c_run(const void* vp) {
+  const auto* p = static_cast<const FprC1mRunArgs*>(vp);
+  if (!p || !p->packed || p->nly <= 0) return FPR_E_ARG;
+  const Args* al = static_cast<const Args*>(p->packed);
+#ifdef C1M_ONLY_FULL
+  if (!p->full) return FPR_E_ARG;
+  return c_launch<true>(al, p->nly, p->call.device, static_cast<cudaStream_t>(p->call.stream));
+#else
+  if (p->full) return c_launch<true>(al, p->nly, p->call.device, static_cast<cudaStream_t>(p->call.stream));
+  return c_launch<false>(al, p->nly, p->call.device, static_cast<cudaStream_t>(p->call.stream));
+#endif
+}
+
+extern "C" {
+static const FprFnEntry k_c1m_fns[] = {
+    {"c1m.info", c1m_c_info, nullptr, (int64_t)sizeof(FprC1mInfoArgs)},
+    {"c1m.maps", c1m_c_maps, nullptr, (int64_t)sizeof(FprC1mMapsArgs)},
+    {"c1m.pack_layer", c1m_c_pack_layer, nullptr, (int64_t)sizeof(FprC1mPackLayerArgs)},
+    {"c1m.run", c1m_c_run, nullptr, (int64_t)sizeof(FprC1mRunArgs)},
+};
+static const FprExtTable k_c1m_table = {FPR_CABI_VERSION, "c1m", "", 4, k_c1m_fns};
+__attribute__((visibility("default"))) const FprExtTable* fpr_c1m_table(void) { return &k_c1m_table; }
+}
+#endif  // FPR_PURE_CABI

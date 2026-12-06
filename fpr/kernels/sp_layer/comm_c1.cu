@@ -1415,6 +1415,63 @@ static int c_tp_rs(const void* a) { return tp_rs_core((const FprCommC1TpRsArgs*)
 static int c_tp_rs_sum(const void* a) { return tp_rs_sum_core((const FprCommC1TpRsSumArgs*)a); }
 static int c_tp_rsl(const void* a) { return tp_rsl_core((const FprCommC1TpRslArgs*)a); }
 static int c_rs_cpushl(const void* a) { return rs_cpushl_core((const FprCommC1RsCpushlArgs*)a); }
+static int c_rs_cpushl_push(const void* a) {
+  const auto* p = (const FprCommC1RsCpushlArgs*)a;
+  try {
+    if (p->H % 8 != 0) return FPR_E_ARG;
+    spc1::LPeersB lp;
+    for (int s = 0; s < spc1::W; ++s) lp.buf[s] = (__nv_bfloat16*)p->lbufs[s];
+    return launch_c(p->c.stream, spc1::k_rs_cpushl_push, (int)p->grid, spc1::THR,
+                    (const __nv_bfloat16*)p->Y, (const int*)p->slotmap, (const __nv_bfloat16*)p->sh,
+                    (int)p->R, (int)p->H, (int)p->c.rank, lp, (unsigned*)p->tick,
+                    (const unsigned char*)p->gr);
+  } catch (...) {
+    return FPR_E_CUDA;
+  }
+}
+static int c_ag_push_noep(const void* a) {
+  const auto* p = (const FprCommC1AgPushNoepArgs*)a;
+  try {
+    if (p->RB % 16 != 0) return FPR_E_ARG;
+    return launch_c(p->c.stream, spc1::k_ag_push_noep, (int)p->ncta * spc1::W, spc1::THR,
+                    (const uint4*)p->src, (int)p->R, (int)p->RB, (int)p->c.rank,
+                    peers_c(p->bufs, p->flags));
+  } catch (...) {
+    return FPR_E_CUDA;
+  }
+}
+static int c_rtop_agw(const void* a) {
+  const auto* p = (const FprCommC1RtopAgwArgs*)a;
+  try {
+    return launch_c(p->c.stream, spc1::k_rtop_agw, ((int)p->R + 3) / 4, 128,
+                    p->logits, p->bias, p->route_scale, (const unsigned char*)p->valid,
+                    (const int*)p->ptok, (int*)p->ids, p->wts, (unsigned*)p->rrow,
+                    (int)p->R, (int)p->c.rank, peers_c(p->bufs2, p->rt_flags),
+                    (const unsigned*)p->my_agf_fl, (unsigned)p->agf_signals,
+                    (const unsigned*)p->my_rt_fl, (unsigned*)p->rt_ep, (unsigned*)p->ticket);
+  } catch (...) {
+    return FPR_E_CUDA;
+  }
+}
+static int c_swiglu_aq128_576(const void* a) {
+  const auto* p = (const FprCommC1SwigluAqArgs*)a;
+  if (!p || p->M <= 0) return FPR_OK;
+  const int MA = (p->M + 3) / 4 * 4;
+  spc1::k_swiglu_aq128_576<<<(p->M + 3) / 4, 160, 0, p->c.stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(p->gu), p->M,
+      reinterpret_cast<uint8_t*>(p->q), p->s, MA);
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+static int c_quant_rows(const void* a) {
+  const auto* p = (const FprCommC1QuantRowsArgs*)a;
+  if (!p || p->M <= 0) return FPR_OK;
+  if (p->N <= 0 || (p->N % 8) != 0) return FPR_E_ARG;
+  spc1::k_quant_rows<<<(int)p->M, 256, 0, p->c.stream>>>(
+      reinterpret_cast<const uint4*>(p->x),
+      reinterpret_cast<uint2*>(p->q),
+      p->s, (int)p->M, (int)(p->N / 8));
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
 static const FprFnEntry k_comm_c1_fns[] = {
     {"comm_c1.init", c_init, nullptr, (int64_t)sizeof(FprCommC1InitArgs)},
     {"comm_c1.ag_push2v", c_ag_push2v, nullptr, (int64_t)sizeof(FprCommC1AgPush2vArgs)},
@@ -1428,8 +1485,13 @@ static const FprFnEntry k_comm_c1_fns[] = {
     {"comm_c1.tp_rs_sum", c_tp_rs_sum, nullptr, (int64_t)sizeof(FprCommC1TpRsSumArgs)},
     {"comm_c1.tp_rsl", c_tp_rsl, nullptr, (int64_t)sizeof(FprCommC1TpRslArgs)},
     {"comm_c1.rs_cpushl", c_rs_cpushl, nullptr, (int64_t)sizeof(FprCommC1RsCpushlArgs)},
+    {"comm_c1.rs_cpushl_push", c_rs_cpushl_push, nullptr, (int64_t)sizeof(FprCommC1RsCpushlArgs)},
+    {"comm_c1.ag_push_noep", c_ag_push_noep, nullptr, (int64_t)sizeof(FprCommC1AgPushNoepArgs)},
+    {"comm_c1.rtop_agw", c_rtop_agw, nullptr, (int64_t)sizeof(FprCommC1RtopAgwArgs)},
+    {"comm_c1.swiglu_aq128_576", c_swiglu_aq128_576, nullptr, (int64_t)sizeof(FprCommC1SwigluAqArgs)},
+    {"comm_c1.quant_rows", c_quant_rows, nullptr, (int64_t)sizeof(FprCommC1QuantRowsArgs)},
 };
-static const FprExtTable k_comm_c1_table = {FPR_CABI_VERSION, "comm_c1", "", 12, k_comm_c1_fns};
+static const FprExtTable k_comm_c1_table = {FPR_CABI_VERSION, "comm_c1", "", 17, k_comm_c1_fns};
 __attribute__((visibility("default"))) const FprExtTable* fpr_comm_c1_table(void) { return &k_comm_c1_table; }
 }
 

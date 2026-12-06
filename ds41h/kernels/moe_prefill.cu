@@ -4171,7 +4171,7 @@ void dispatch_gemm(int mode, int variant, const GemmArgs& args_in, int R) {
 #endif  // DS41H_DEVICE_ONLY
 }  // namespace
 
-#ifndef DS41H_DEVICE_ONLY
+#if !defined(DS41H_DEVICE_ONLY) && !defined(FPR_PURE_CABI)
 // Route-side kernels (moe_route.cu)
 void ds41h_moe_topk(torch::Tensor logits, torch::Tensor bias, c10::optional<torch::Tensor> bias_vl, c10::optional<torch::Tensor> input_ids,
                     int64_t image_lo, double scale, bool renormalize, torch::Tensor out_w, torch::Tensor out_ids);

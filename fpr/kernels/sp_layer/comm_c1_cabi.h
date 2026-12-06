@@ -172,7 +172,7 @@ typedef struct {                       // = pybind rs_cpushl(Y, slotmap, sh, R, 
   const void* Y;                       // bf16 [slots, H]
   const int32_t* slotmap;              // [W * R, 6]
   const void* sh;                      // bf16 [W * R, H] or NULL
-  void* out;                           // bf16 [R, H] out
+  void* out;                           // bf16 [R, H] out (unused by rs_cpushl_push)
   const void* gr;                      // [W * R, 64 B]
   uint32_t* tick;                      // [>= grid]
   int32_t R;
@@ -180,6 +180,56 @@ typedef struct {                       // = pybind rs_cpushl(Y, slotmap, sh, R, 
   int32_t grid;
   void* lbufs[FPR_COMM_C1_W];          // lamport slots bf16 [2][W][R][H] on each rank, filled with -0.0 at allocation
 } FprCommC1RsCpushlArgs;
+
+typedef struct {                       // = pybind ag_push_noep(src, rank, bufs, flags, ncta)
+  FprCall c;                           // c.rank: this rank
+  const void* src;                     // [R, RB bytes]
+  int32_t R;
+  int32_t RB;                          // % 16 == 0
+  int32_t ncta;
+  int32_t pad_;
+  void* bufs[FPR_COMM_C1_W];           // gather buffer [W * R, RB] on each rank
+  uint32_t* flags[FPR_COMM_C1_W];      // agf flag on each rank
+} FprCommC1AgPushNoepArgs;
+
+typedef struct {                       // = pybind rtop_agw(...)
+  FprCall c;                           // c.rank: this rank
+  const float* logits;                 // [>= R, 384] fp32
+  const float* bias;                   // [384] fp32
+  const uint8_t* valid;                // [R]
+  const int32_t* ptok;                 // [R]
+  int32_t* ids;                        // [R, 6]
+  float* wts;                          // [R, 6]
+  void* rrow;                          // [R, 64 B]
+  float route_scale;
+  int32_t R;
+  void* bufs2[FPR_COMM_C1_W];          // routing gather buffers [W * R, 64]
+  uint32_t* rt_flags[FPR_COMM_C1_W];   // rt flag on each rank
+  const uint32_t* my_agf_fl;           // this rank's agf flag
+  const uint32_t* my_rt_fl;            // this rank's rt flag
+  uint32_t* rt_ep;                     // this rank's rt epoch counter
+  uint32_t* ticket;                    // [>= 1] per-call-site ticket (grid = (R+3)/4)
+  uint32_t agf_signals;                // W * agf_ncta
+  uint32_t pad_;
+} FprCommC1RtopAgwArgs;
+
+typedef struct {                       // = pybind swiglu_aq128_576(gu, q, s)
+  FprCall c;
+  const void* gu;                      // bf16 [M, 1152]
+  void* q;                             // e4m3 [M, 640]
+  float* s;                            // fp32 [5 * MA], MA = ((M+3)/4)*4
+  int32_t M;
+  int32_t pad_;
+} FprCommC1SwigluAqArgs;
+
+typedef struct {                       // = pybind quant_rows(x, q, s)
+  FprCall c;
+  const void* x;                       // bf16 [M, N]
+  void* q;                             // e4m3 [M, N]
+  float* s;                            // fp32 [M]
+  int32_t M;
+  int32_t N;                           // % 8 == 0
+} FprCommC1QuantRowsArgs;
 
 const FprExtTable* fpr_comm_c1_table(void);
 

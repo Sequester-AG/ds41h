@@ -122,10 +122,29 @@ FPR_HD float log1p_neg_stable(float value) {
     return (value < 0.25f) ? series : direct;
 }
 
-FPR_HD float gumbel_noise32(int64_t seed, int64_t pos, uint32_t token_id, bool is_drafting) {
-    if (is_drafting) pos += kDraftNoiseSalt;
-    float u = murmur3_uniform32(seed, pos, token_id);
+// Precompute the 3 loop-invariant Murmur3 rounds for (seed, pos, is_drafting) once per row.
+FPR_HD uint32_t murmur3_hash32_prefix(int64_t seed_i64, int64_t pos_i64, bool is_drafting, uint32_t domain = 0u) {
+    if (is_drafting) pos_i64 += kDraftNoiseSalt;
+    uint64_t seed = static_cast<uint64_t>(seed_i64);
+    uint64_t pos = static_cast<uint64_t>(pos_i64);
+    uint32_t h = domain;
+    h = murmur3_mix(h, static_cast<uint32_t>(seed & 0xFFFFFFFFu));
+    h = murmur3_mix(h, static_cast<uint32_t>((seed >> 32) & 0xFFFFFFFFu));
+    h = murmur3_mix(h, static_cast<uint32_t>(pos & 0xFFFFFFFFu));
+    return h;
+}
+
+FPR_HD float gumbel_noise32_from_prefix(uint32_t h_base, uint32_t token_id) {
+    uint32_t r = murmur3_fmix32(murmur3_mix(h_base, token_id) ^ 16u);
+    int32_t hi16 = static_cast<int32_t>(r >> 16);
+    int32_t lo16 = static_cast<int32_t>(r & 0xFFFFu);
+    float u = static_cast<float>(hi16) * 1.52587890625e-05f +
+              (static_cast<float>(lo16) + 0.5f) * 2.3283064365386963e-10f;
     return -logf(-log1p_neg_stable(u));
+}
+
+FPR_HD float gumbel_noise32(int64_t seed, int64_t pos, uint32_t token_id, bool is_drafting) {
+    return gumbel_noise32_from_prefix(murmur3_hash32_prefix(seed, pos, is_drafting, 0u), token_id);
 }
 
 }  // namespace fpr::pure

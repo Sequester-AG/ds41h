@@ -11,9 +11,15 @@
 // ascending position order, n <= K rows 0 .. n-1 then -1, cblk position map, the same kCMax overflow path streamed over
 // the row, the same `slow` counter). The result is a pure function of the row, so it is bitwise the served output; the
 // test checks that on random / tie-heavy / NaN / inf / short rows.
+#ifndef FPR_PURE_CABI
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
+#else
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <algorithm>
+#endif
 
 #include <cub/block/block_scan.cuh>
 
@@ -149,6 +155,11 @@ struct Args {
   int K;
   int* slow;
   int na;   // block-key array length (>= the widest row's blocks and >= 2 kCMax)
+  const int* bt;
+  long ldbt;
+  const int* seq_of_row;
+  int* glen;
+  int rpp_shift;
 };
 
 template <int TPB>
@@ -161,9 +172,23 @@ __global__ void __launch_bounds__(TPB) topk4_kernel(const Args a) {
   const int K = a.K;
   int* out = a.out + row * a.ldo;
   const int* cblk = a.cblk ? a.cblk + row * a.ldc : nullptr;
+  const int seq = a.bt ? __ldg(a.seq_of_row + row) : -1;
+  const int* bt_row = (a.bt && seq >= 0) ? (a.bt + long(seq) * a.ldbt) : nullptr;
+  const int rpp_sh = a.rpp_shift;
+  const int rpp_m = (1 << rpp_sh) - 1;
+  if (a.glen && tid == 0) {
+    const int ol = n < K ? n : K;
+    a.glen[row] = ol > 0 ? ol : 0;
+  }
   auto posmap = [&](int p) { return cblk ? ((__ldg(cblk + (p >> 3)) << 3) | (p & 7)) : p; };
+  auto map_out = [&](int p) -> int {
+    const int lp = posmap(p);
+    if (!a.bt) return lp;
+    if (!bt_row || lp < 0) return -1;
+    return (__ldg(bt_row + (lp >> rpp_sh)) << rpp_sh) | (lp & rpp_m);
+  };
   if (n <= K) {
-    for (int i = tid; i < K; i += TPB) out[i] = i < n ? posmap(i) : -1;
+    for (int i = tid; i < K; i += TPB) out[i] = i < n ? map_out(i) : -1;
     return;
   }
   const float* lrow = a.lg + row * a.ld;
@@ -237,16 +262,31 @@ __global__ void __launch_bounds__(TPB) topk4_kernel(const Args a) {
     auto get = [&](int i) { return ckey[i]; };
     int gt;
     const uint32_t kth = kth_key<TPB>(sm, C, K, get, gt);
-    emit_sel<TPB>(sm, C, kth, K - gt, get, [&](int i) { return posmap(cpos[i]); }, out);
+    emit_sel<TPB>(sm, C, kth, K - gt, get, [&](int i) { return map_out(cpos[i]); }, out);
   } else {
     if (tid == 0) atomicAdd(a.slow, 1);
     auto get = [&](int i) { return ukey(__ldg(lrow + i)); };
     int gt;
     const uint32_t kth = kth_key<TPB>(sm, n, K, get, gt);
-    emit_sel<TPB>(sm, n, kth, K - gt, get, [&](int i) { return posmap(i); }, out);
+    emit_sel<TPB>(sm, n, kth, K - gt, get, [&](int i) { return map_out(i); }, out);
   }
 }
 
+template <int TPB>
+int launch_c(const Args& k, int rows, cudaStream_t st, int dev) {
+  static bool set[64] = {false};
+  const size_t smem = Sm<TPB>::bytes(k.na);
+  if (smem > 232448) return -1;
+  if (!set[dev & 63]) {
+    if (cudaFuncSetAttribute(topk4_kernel<TPB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448) != cudaSuccess)
+      return -2;
+    set[dev & 63] = true;
+  }
+  topk4_kernel<TPB><<<rows, TPB, smem, st>>>(k);
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+#ifndef FPR_PURE_CABI
 template <int TPB>
 void launch(const Args& k, int rows, cudaStream_t st, int dev) {
   static bool set[64] = {false};
@@ -259,9 +299,55 @@ void launch(const Args& k, int rows, cudaStream_t st, int dev) {
   topk4_kernel<TPB><<<rows, TPB, smem, st>>>(k);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+#endif
 
 }  // namespace idx2f_topk4
 
+#include "idx2f_topk4_cabi.h"
+
+static int c_topk4_init(const void* vp) {
+  using namespace idx2f_topk4;
+  const auto* p = static_cast<const FprIdx2fTopk4InitArgs*>(vp);
+  if (!p) return FPR_E_ARG;
+  if (cudaFuncSetAttribute(topk4_kernel<256>, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448) != cudaSuccess) return FPR_E_CUDA;
+  if (cudaFuncSetAttribute(topk4_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448) != cudaSuccess) return FPR_E_CUDA;
+  if (cudaFuncSetAttribute(topk4_kernel<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448) != cudaSuccess) return FPR_E_CUDA;
+  return FPR_OK;
+}
+
+static int c_topk4_run(const void* vp) {
+  using namespace idx2f_topk4;
+  const auto* p = static_cast<const FprIdx2fTopk4Args*>(vp);
+  if (!p || p->rows < 0 || p->k <= 0 || p->k > kCMax) return FPR_E_ARG;
+  if (p->rows == 0) return FPR_OK;
+  const int nbm = p->nb_max > 0 ? int(p->nb_max) : int(p->ld_bmax);
+  int rpp_sh = 0;
+  if (p->bt && p->rpp > 0) {
+    int v = p->rpp;
+    while ((v >>= 1) > 0) ++rpp_sh;
+  }
+  Args a{p->logits, (long)p->ld_logits, p->lens, p->bmax, (long)p->ld_bmax,
+         p->out, (long)p->ld_out, p->cblk, (long)p->ld_cblk, int(p->k),
+         p->slow, std::max(nbm, 2 * kCMax),
+         p->bt, (long)p->ld_bt, p->seq_of_row, p->glen, rpp_sh};
+  int rc = -1;
+  if (p->tpb == 256) rc = launch_c<256>(a, int(p->rows), p->call.stream, p->call.device);
+  else if (p->tpb == 512) rc = launch_c<512>(a, int(p->rows), p->call.stream, p->call.device);
+  else if (p->tpb == 1024) rc = launch_c<1024>(a, int(p->rows), p->call.stream, p->call.device);
+  else return FPR_E_ARG;
+  return rc == 0 ? FPR_OK : (rc == -1 ? FPR_E_SHAPE : FPR_E_CUDA);
+}
+
+extern "C" {
+static const FprFnEntry k_idx2f_topk4_fns[] = {
+    {"idx2f_topk4.init", c_topk4_init, nullptr, (int64_t)sizeof(FprIdx2fTopk4InitArgs)},
+    {"idx2f_topk4.topk4", c_topk4_run, nullptr, (int64_t)sizeof(FprIdx2fTopk4Args)},
+};
+static const FprExtTable k_idx2f_topk4_table = {FPR_CABI_VERSION, "idx2f_topk4", "", 2, k_idx2f_topk4_fns};
+__attribute__((visibility("default"))) const FprExtTable* fpr_idx2f_topk4_table(void) { return &k_idx2f_topk4_table; }
+}
+
+#ifndef FPR_PURE_CABI
 static void check_rows(const at::Tensor& t, const char* name, at::ScalarType ty) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == ty && t.dim() == 2 && t.stride(1) == 1, name, ": 2-D, unit inner stride");
 }
@@ -307,3 +393,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("nb_max") = 0);
   m.def("smem_bytes", &smem_bytes);
 }
+#endif  // FPR_PURE_CABI

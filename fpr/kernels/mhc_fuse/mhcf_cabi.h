@@ -69,6 +69,23 @@ typedef struct {   // = pybind frow_rs(slots, flag, epoch, signals, rs, post, co
   int32_t* ptok_o;        // [>= R] or NULL
 } FprMhcfFrowRsArgs;
 
+typedef struct {   // = pybind frow_rsl(Y, slotmap, sh, lbuf, tick, gr, rank, rs, post, comb, lag, normw, eps, xn, out, ptok_o)
+  FprCall c;              // c.rank = this rank
+  const void* Y;          // bf16 [slots, D]
+  const int32_t* slotmap; // [4 * R, 6]
+  const void* sh;         // bf16 [4 * R, D] or NULL
+  void* lbuf;             // bf16 [2, 4, R, D] lamport buffer (reset to -0.0 in-kernel)
+  const uint32_t* tick;   // [>= 1] lamport round counter
+  const void* gr;         // [4 * R, 64 B] gathered routing rows
+  const void* rs;         // bf16 [R, HC * D]
+  float* post; float* comb; float* lag; const float* normw;
+  float norm_eps;
+  int32_t R;
+  void* xn;               // bf16 [>= R, HC * D]
+  void* out;              // bf16 [>= R, D]
+  int32_t* ptok_o;        // [>= R] or NULL
+} FprMhcfFrowRslArgs;
+
 const FprExtTable* fpr_mhcf_table(void);
 
 #ifdef __cplusplus

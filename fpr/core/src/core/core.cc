@@ -344,30 +344,50 @@ class Core final : public ICore {
 
   bool step_sync() {   // EngineCore.step + post_step
     if (!lc_.has_requests()) return false;
+    static const int kCoreProf = []() {
+      const char* e = std::getenv("FPR_PURE_PROFILE");
+      return (e && *e) ? std::atoi(e) : 0;
+    }();
+    const double t0 = kCoreProf ? mono_now() : 0.0;
     auto p = std::make_unique<Pending>();
     sched(p.get());
+    const double t1 = kCoreProf ? mono_now() : 0.0;
     build_input(p.get());
+    const double t2 = kCoreProf ? mono_now() : 0.0;
     core::ModelOut mo;
+    double t3 = t2, t4 = t2;
     if (p->so.total == 0) {
       if (!p->in.finished.empty() || !p->in.preempted.empty() || !p->in.new_reqs.empty()) {
         sample(p.get());                               // frees only
         std::vector<StepResult> res;
         worker_->wait(p->h, &res);
       }
+      t3 = kCoreProf ? mono_now() : 0.0;
       if (cfg_.hooks.merge) cfg_.hooks.merge(p->so, {}, &mo);
       else core::merge_results(p->so, {}, &mo);
+      t4 = kCoreProf ? mono_now() : 0.0;
     } else {
       bitmask(p.get());
       sample(p.get());
+      t3 = kCoreProf ? mono_now() : 0.0;
       result(p.get(), &mo);
+      t4 = kCoreProf ? mono_now() : 0.0;
     }
     process_aborts();
     update(p.get(), mo);
+    const double t5 = kCoreProf ? mono_now() : 0.0;
     bool executed = p->so.total > 0;
     if (cfg_.check_for_draft_tokens && executed && has_last_drafts_) {   // post_step
       lc_.update_draft_token_ids(last_drafts_);
       has_last_drafts_ = false;
       if (cfg_.hooks.on_call) cfg_.hooks.on_call("drafts", p->so, nullptr, nullptr);
+    }
+    if (kCoreProf && executed && (p->so.phys_step % 20 == 0)) {
+      const double t6 = mono_now();
+      std::fprintf(stderr, "[CORE_PROF] step=%lld rows=%lld | sched=%.3fms build=%.3fms merge=%.3fms upd=%.3fms dr=%.3fms | host_tot=%.3fms\n",
+                   (long long)p->so.phys_step, (long long)p->so.total,
+                   (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t4 - t3) * 1e3, (t5 - t4) * 1e3, (t6 - t5) * 1e3,
+                   ((t2 - t0) + (t6 - t3)) * 1e3);
     }
     return executed;
   }
@@ -399,9 +419,6 @@ class Core final : public ICore {
     int64_t rows = -1, dec = -1, step = -1, waited_step = -1;
     bool any = false;
   };
-  static double mono_now() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-  }
   void log_step(const StepLog& l) {
     if (!slog_ || !l.any) return;
     std::fprintf(slog_, "{\"t\":%.6f,\"sched_ms\":%.3f,\"disp_ms\":%.3f,\"wait_ms\":%.3f,\"upd_ms\":%.3f,\"rows\":%lld,"

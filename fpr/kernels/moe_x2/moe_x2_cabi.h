@@ -32,6 +32,25 @@ typedef struct {
   int32_t* ctr;            // int32 [>= 2], zeroed
 } FprMoeX2RunArgs;
 
+typedef struct {
+  FprCall call;
+  const void* x;           // bf16 [T, 5120]
+  int64_t T;
+  void* img;               // holds qtok+stok in second half
+  int64_t img_bytes;
+} FprMoeX2QuantTokArgs;
+
+typedef struct {
+  FprCall call;
+  const void* ecs;
+  const int32_t* counts;
+  void* img;
+  int64_t img_bytes;
+  int64_t T;
+  int32_t grid;            // 0 = 4 * sms
+  int32_t pad_;
+} FprMoeX2GatherQ8Args;
+
 const FprExtTable* fpr_moe_x2_table(void);
 
 #ifdef __cplusplus

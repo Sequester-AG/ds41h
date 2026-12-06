@@ -5,11 +5,13 @@
 #include "deepgemm_pure.h"
 #include "../kernels/attn_dense/dg_cabi.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 
 namespace {
 
@@ -141,5 +143,35 @@ extern "C" __attribute__((visibility("default"))) int fpr_dg_pure_init_cache(con
     std::lock_guard<std::mutex> lk(g_init_mu);
     if (!cache_dir || !*cache_dir) return FPR_E_ARG;
     g_dg = std::make_unique<fpr::pure::DeepGemmPure>(cache_dir);
-    return g_dg->num_indexed_kernels() > 0 ? FPR_OK : FPR_E_INIT;
+    if (g_dg->num_indexed_kernels() == 0) return FPR_E_INIT;
+
+    // Preload every cubin selectable across all 6 DeepSeek-V4.1-Flash dense shapes and all M in [1..18432]
+    // BEFORE any multi-GPU NVLink spin-wait runs (cuLibraryLoadFromFile serializes across active CUDA contexts!).
+    struct Shape { fpr::pure::DgGemmType t; uint32_t G, N, K; };
+    static constexpr Shape kShapes[] = {
+        {fpr::pure::DgGemmType::Normal,  1, 1792,  5120},
+        {fpr::pure::DgGemmType::Normal,  1, 32768, 1280},
+        {fpr::pure::DgGemmType::Normal,  1, 5120,  8192},
+        {fpr::pure::DgGemmType::Normal,  1, 1152,  5120},
+        {fpr::pure::DgGemmType::Normal,  1, 5120,   640},
+        {fpr::pure::DgGemmType::Batched, 8, 1024,  4096},
+    };
+    static constexpr uint32_t kSmsList[] = {108u, 112u, 114u, 116u, 120u, 124u, 128u, 132u};
+    std::unordered_set<const fpr::pure::DgKernelSpec*> to_load;
+    for (const auto& s : kShapes) {
+        for (uint32_t sms : kSmsList) {
+            for (uint32_t M = 1; M <= 36864; M += (M < 512 ? 1 : 64)) {
+                if (const auto* sp = g_dg->select_kernel(s.t, M, s.N, s.K, s.G, sms)) {
+                    to_load.insert(sp);
+                }
+            }
+        }
+    }
+    int ok_cnt = 0;
+    for (const auto* sp : to_load) {
+        if (g_dg->preload_kernel(sp, 4)) ++ok_cnt;
+    }
+    std::fprintf(stderr, "[fpr_dg_pure] preloaded %d/%zu DeepGEMM FP8 cubins across 4 GPUs\n",
+                 ok_cnt, to_load.size());
+    return FPR_OK;
 }

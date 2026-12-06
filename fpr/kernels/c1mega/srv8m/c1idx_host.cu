@@ -3,9 +3,14 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#ifndef FPR_PURE_CABI
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
+#else
+#include <string.h>
+#include "c1idx_host_cabi.h"
+#endif
 
 #include "c1e0.cuh"
 #include "c1e0k.cuh"   // E0 as its own launch: k_e0
@@ -13,6 +18,7 @@
 #include "c1idx.cuh"
 
 namespace c1ixh {
+#ifndef FPR_PURE_CABI
 static PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
   static PFN_cuTensorMapEncodeTiled_v12000 fn = nullptr;
   if (!fn) {
@@ -178,6 +184,7 @@ std::vector<int64_t> e0_warm() {
   TORCH_CHECK(cudaFuncGetAttributes(&fa, c1e0k::k_e0) == cudaSuccess, "e0_warm: cudaFuncGetAttributes(k_e0)");
   return {(int64_t)fa.numRegs, (int64_t)c1e0k::SMEM, (int64_t)fa.localSizeBytes, (int64_t)c1e0k::THR};
 }
+#endif  // !FPR_PURE_CABI
 // R11: Fused 3-layer DSpark aux mean (replaces 6 PyTorch reduce+copy kernels = 20 us -> ~2.5 us on C1 L, bit-exact)
 __global__ void k_aux3_mean(const __nv_bfloat16* __restrict__ x0, const __nv_bfloat16* __restrict__ x1,
                             const __nv_bfloat16* __restrict__ x2, __nv_bfloat16* __restrict__ dst,
@@ -208,6 +215,7 @@ __global__ void k_aux3_mean(const __nv_bfloat16* __restrict__ x0, const __nv_bfl
     reinterpret_cast<uint4*>(out)[q] = o;
   }
 }
+#ifndef FPR_PURE_CABI
 void aux3_mean(torch::Tensor x0, torch::Tensor x1, torch::Tensor x2, torch::Tensor dst) {
   const c10::cuda::CUDAGuard g(dst.device());
   const int M = (int)x0.size(0);
@@ -246,3 +254,175 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ds_words", &c1ixh::ds_words);
   m.def("ds_dbg", &c1ixh::ds_dbg);
 }
+#else  // FPR_PURE_CABI
+}  // namespace c1ixh
+
+static PFN_cuTensorMapEncodeTiled_v12000 c_ix_encode_fn() {
+  static PFN_cuTensorMapEncodeTiled_v12000 fn = nullptr;
+  if (!fn) {
+    cudaDriverEntryPointQueryResult q;
+    void* p = nullptr;
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q) == cudaSuccess && p)
+      fn = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(p);
+  }
+  return fn;
+}
+
+static bool c_ix_enc3(CUtensorMap* m, CUtensorMapDataType ty, const void* p, cuuint64_t d0, cuuint64_t d1, cuuint64_t d2,
+                      cuuint64_t s1, cuuint64_t s2, cuuint32_t b0, cuuint32_t b1, cuuint32_t b2) {
+  auto fn = c_ix_encode_fn();
+  if (!fn || !p) return false;
+  const cuuint64_t d[3] = {d0, d1, d2}, st[2] = {s1, s2};
+  const cuuint32_t b[3] = {b0, b1, b2}, es[3] = {1, 1, 1};
+  return fn(m, ty, 3, const_cast<void*>(p), d, st, b, es, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+static int c_ix_info(const void* vp) {
+  auto* p = const_cast<FprC1ixInfoArgs*>(static_cast<const FprC1ixInfoArgs*>(vp));
+  if (!p) return FPR_E_ARG;
+  p->ix_bytes = (int64_t)sizeof(c1ix::IxLayer);
+  p->eg_bytes = (int64_t)sizeof(c1eg::EngArgs);
+  p->e0_bytes = (int64_t)sizeof(c1e0::E0Args);
+  p->xs_bytes = (int64_t)c1ix::XS_BYTES;
+  p->ds_words = (int64_t)c1ix::DS_WORDS;
+  p->nrm = (int64_t)C1M_NRM;
+  return FPR_OK;
+}
+
+static int c_ix_maps(const void* vp) {
+  const auto* p = static_cast<const FprC1ixMapsArgs*>(vp);
+  if (!p || !p->out_maps || p->out_bytes < 5 * 128) return FPR_E_ARG;
+  memset(p->out_maps, 0, 5 * 128);
+  CUtensorMap* m = static_cast<CUtensorMap*>(p->out_maps);
+  const auto U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16, U8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;
+  bool ok = true;
+  if (p->comp_w) ok &= c_ix_enc3(m, U16, p->comp_w, 64, (cuuint64_t)p->comp_rows, 80, 10240, 128, 64, 16, 8);
+  ok &= c_ix_enc3(m + 1, U16, p->wp, 64, 32, 80, 10240, 128, 64, 16, 8);
+  ok &= c_ix_enc3(m + 2, U8, p->wq, 128, 4096, 10, 1280, 128, 128, 32, 2);
+  ok &= c_ix_enc3(m + 3, U8, p->kpages, 128, (cuuint64_t)p->bs, (cuuint64_t)p->npages, 128, (cuuint64_t)p->kstride, 128, (cuuint32_t)p->bs, 1);
+  ok &= c_ix_enc3(m + 4, U8, p->kpages, 128, (cuuint64_t)p->bs, (cuuint64_t)p->npages, 128, (cuuint64_t)p->kstride, 128, 8, 1);
+  return ok ? FPR_OK : FPR_E_CUDA;
+}
+
+static int c_ix_pack_ix(const void* vp) {
+  const auto* p = static_cast<const FprC1ixPackIxArgs*>(vp);
+  if (!p || !p->out_ix || p->out_bytes < (int64_t)sizeof(c1ix::IxLayer) || p->n_p < 35 || p->n_v < 13) return FPR_E_ARG;
+  c1ix::IxLayer L{};
+  c1ix::IdxArgs& a = L.s;
+  auto P = [&](int i) -> void* { return (void*)(uintptr_t)p->p[i]; };
+  a.L = int(p->v[0]); a.ratio = int(p->v[1]); a.bs = int(p->v[2]);
+  a.q8 = (const uint8_t*)P(0); a.wo = (const float*)P(1); a.lens = (const int*)P(2); a.kpages = (const uint8_t*)P(3);
+  a.kstride = p->v[3];
+  a.bt = (const int*)P(4); a.logits = (float*)P(5); a.ldl = int(p->v[4]); a.bmax = (float*)P(6); a.ldb = int(p->v[5]);
+  a.cand = (int*)P(7); a.gout = (int*)P(8); a.ldg = int(p->v[6]); a.glen = (int*)P(9); a.cnt = (unsigned*)P(10);
+  a.tmk = (const CUtensorMap*)P(11); a.slow = (int*)P(12); a.cand_n = (int*)P(13); a.cblk = (const int*)P(14);
+  a.cblk_n = (const int*)P(15); a.tmk8 = (const CUtensorMap*)P(16);
+  L.kind = int(p->v[7]); L.NR = int(p->v[8]); L.ratio = int(p->v[1]);
+  L.ain = (const __nv_bfloat16*)P(17); L.pos = (const long long*)P(18); L.cos_sin = (const float*)P(19);
+  L.ntc = int(p->v[9]); L.nt1 = int(p->v[9]) + 2;
+  L.ks = (float*)P(20); L.wbuf = (__nv_bfloat16*)P(21); L.q = (__nv_bfloat16*)P(22); L.wq_s = (const uint8_t*)P(23);
+  L.wk = (const __nv_bfloat16*)P(24); L.cnorm = (const __nv_bfloat16*)P(25); L.knorm = (const __nv_bfloat16*)P(26);
+  L.eps = p->eps;
+  L.ring = (float*)P(27); L.ring_stride = p->v[10]; L.rslot = (const long long*)P(28); L.cslot = (const long long*)P(29);
+  L.comp = (uint8_t*)P(30); L.kidx = (uint8_t*)P(31); L.pstride = p->v[11]; L.tm = (const CUtensorMap*)P(32);
+  L.skip = int(p->v[12]); L.itick = (unsigned*)P(33); L.selflag = (unsigned*)P(34);
+  if (p->n_p >= 37 && p->n_v >= 14) { a.dbt = (const int*)P(35); a.preq = (const long long*)P(36); a.dbt_ld = p->v[13]; }
+  if (p->n_p >= 38) L.tim = (unsigned long long*)P(37);
+  if (p->n_p >= 39) L.rowsel = (unsigned*)P(38);
+  if (p->n_p >= 40 && p->n_v >= 16) { a.dsc = (unsigned*)P(39); a.dthr = int(p->v[14]); a.uni = int(p->v[15]); }
+  memcpy(p->out_ix, &L, sizeof(L));
+  return FPR_OK;
+}
+
+static int c_ix_pack_eg(const void* vp) {
+  const auto* p = static_cast<const FprC1ixPackEgArgs*>(vp);
+  if (!p || !p->out_eg || p->out_bytes < (int64_t)sizeof(c1eg::EngArgs) || (p->n_p != 21 && p->n_p != 26)) return FPR_E_ARG;
+  c1eg::EngArgs e{};
+  auto P = [&](int i) -> void* { return (void*)(uintptr_t)p->p[i]; };
+  e.li = p->li; e.kv_stride = p->kv_stride;
+  e.kv = (const __nv_bfloat16*)P(0); e.keep = (const unsigned char*)P(1);
+  for (int s = 0; s < c1eg::W; ++s) {
+    e.kvl[s] = (__nv_bfloat16*)P(2 + s);
+    e.keepl[s] = (unsigned char*)P(6 + s);
+    e.kflag[s] = (unsigned*)P(10 + s);
+  }
+  e.qw = (const __nv_bfloat16*)P(14); e.kw = (const __nv_bfloat16*)P(15);
+  e.eps = p->eps; e.clampv = p->clampv;
+  e.part = (double*)P(16); e.x1 = (__nv_bfloat16*)P(17); e.zrow = (const __nv_bfloat16*)P(18);
+  e.cnt = (unsigned*)P(19); e.tick = (unsigned*)P(20);
+  if (p->n_p == 26) {
+    e.e0 = P(21); e.kvloc = (const __nv_bfloat16*)P(22); e.keeploc = (const unsigned char*)P(23);
+    e.kvcnt = (const unsigned*)P(24); e.e0tick = (const unsigned*)P(25);
+  }
+  memcpy(p->out_eg, &e, sizeof(e));
+  return FPR_OK;
+}
+
+static int c_ix_pack_e0(const void* vp) {
+  const auto* p = static_cast<const FprC1ixPackE0Args*>(vp);
+  if (!p || !p->out_e0 || p->out_bytes < (int64_t)sizeof(c1e0::E0Args)) return FPR_E_ARG;
+  c1e0::E0Args e{};
+  auto P = [&](int i) -> void* { return (void*)(uintptr_t)p->p[i]; };
+  e.NR = p->NR; e.owner = p->owner; e.cstride = p->cstride;
+  e.wp[0] = (const uint8_t*)P(0); e.wp[1] = (const uint8_t*)P(1);
+  e.xo[0] = (const __nv_bfloat16*)P(3); e.xo[1] = (const __nv_bfloat16*)P(4); e.keepo = (const unsigned char*)P(5);
+  for (int s = 0; s < c1e0::W; ++s) {
+    for (int li = 0; li < c1e0::NL; ++li) {
+      e.xl[s][li] = (__nv_bfloat16*)P(6 + 2 * s + li);
+      e.kvd[s][li] = (__nv_bfloat16*)P(22 + 2 * s + li);
+    }
+    e.keepl[s] = (unsigned char*)P(14 + s);
+    e.xcnt[s] = (unsigned*)P(18 + s);
+    e.kvcnt[s] = (unsigned*)P(30 + s);
+  }
+  e.tick = (unsigned*)P(34);
+  memcpy(p->out_e0, &e, sizeof(e));
+  return FPR_OK;
+}
+
+static bool c_e0_attr_set(int dev) {
+  static bool done[64] = {};
+  if (dev < 0 || dev >= 64) return false;
+  if (!done[dev]) {
+    if (cudaFuncSetAttribute(c1e0k::k_e0, cudaFuncAttributeMaxDynamicSharedMemorySize, c1e0k::SMEM) != cudaSuccess)
+      return false;
+    done[dev] = true;
+  }
+  return true;
+}
+
+static int c_ix_e0_run(const void* vp) {
+  const auto* p = static_cast<const FprC1ixE0RunArgs*>(vp);
+  if (!p || !p->e0b || p->rank < 0 || p->rank >= c1e0::W) return FPR_E_ARG;
+  if (!c_e0_attr_set(p->call.device)) return FPR_E_CUDA;
+  c1e0k::k_e0<<<c1e0k::GRID, c1e0k::THR, c1e0k::SMEM, static_cast<cudaStream_t>(p->call.stream)>>>(
+      static_cast<const c1e0::E0Args*>(p->e0b), p->rank);
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+
+static int c_ix_aux3_mean(const void* vp) {
+  const auto* p = static_cast<const FprC1ixAux3MeanArgs*>(vp);
+  if (!p || !p->x0 || !p->x1 || !p->x2 || !p->dst || p->M <= 0) return FPR_E_ARG;
+  c1ixh::k_aux3_mean<<<p->M * 3, 256, 0, static_cast<cudaStream_t>(p->call.stream)>>>(
+      static_cast<const __nv_bfloat16*>(p->x0),
+      static_cast<const __nv_bfloat16*>(p->x1),
+      static_cast<const __nv_bfloat16*>(p->x2),
+      static_cast<__nv_bfloat16*>(p->dst), p->M, p->dst_s0, p->dst_s1);
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+
+extern "C" {
+static const FprFnEntry k_c1ix_fns[] = {
+    {"c1ix.info", c_ix_info, nullptr, (int64_t)sizeof(FprC1ixInfoArgs)},
+    {"c1ix.ix_maps", c_ix_maps, nullptr, (int64_t)sizeof(FprC1ixMapsArgs)},
+    {"c1ix.pack_ix", c_ix_pack_ix, nullptr, (int64_t)sizeof(FprC1ixPackIxArgs)},
+    {"c1ix.pack_eg", c_ix_pack_eg, nullptr, (int64_t)sizeof(FprC1ixPackEgArgs)},
+    {"c1ix.pack_e0", c_ix_pack_e0, nullptr, (int64_t)sizeof(FprC1ixPackE0Args)},
+    {"c1ix.e0_run", c_ix_e0_run, nullptr, (int64_t)sizeof(FprC1ixE0RunArgs)},
+    {"c1ix.aux3_mean", c_ix_aux3_mean, nullptr, (int64_t)sizeof(FprC1ixAux3MeanArgs)},
+};
+static const FprExtTable k_c1ix_table = {FPR_CABI_VERSION, "c1ix", "", 7, k_c1ix_fns};
+__attribute__((visibility("default"))) const FprExtTable* fpr_c1ix_table(void) { return &k_c1ix_table; }
+}
+#endif  // FPR_PURE_CABI

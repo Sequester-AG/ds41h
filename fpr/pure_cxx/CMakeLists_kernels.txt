@@ -1,14 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 90a)
+endif()
 project(fpr_pure_kernels LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 90a)
-endif()
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -39,10 +38,11 @@ add_pure_kernel(tail_gather  "tail_gather/tail_gather.cu")
 add_pure_kernel(d13tail      "d13tail/d13tail.cu")
 add_pure_kernel(hsdprep      "d13s/hsdprep.cu")
 add_pure_kernel(rowexp       "rowexp/rowexp.cu")
-add_pure_kernel(attn_dense   "attn_dense/dense.cu" DEFS DENSE_PDL=0)
+add_pure_kernel(attn_dense   "attn_dense/dense.cu" DEFS DENSE_PDL=1)
 add_pure_kernel(gatherk      "attn_dense/gather_k.cu")
 add_pure_kernel(ropeq64      "attn_dense/ropeq64.cu")
-add_pure_kernel(w8a16        "attn_dense/w8a16.cu" DEFS W8_ABL=0 W8_PROF=0 W8_DQ=1 LIBS CUDA::cuda_driver)
+target_compile_options(fpr_k_ropeq64 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -Xptxas=-O3>)
+add_pure_kernel(w8a16        "attn_dense/w8a16.cu" DEFS W8_ABL=0 W8_PROF=0 W8_DQ=1 W8_NTMIN=32 LIBS CUDA::cuda_driver)
 add_pure_kernel(ctx3         "hsdtail/ctx3.cu")
 add_pure_kernel(dtail        "hsdtail/dtail.cu")
 add_pure_kernel(rtag         "hsdtail/rtag.cu")
@@ -57,14 +57,28 @@ add_pure_kernel(mhcf         "mhc_fuse/mhcf.cu")
 set(CUTLASS_INC "" CACHE PATH "Optional header-only CUTLASS include directory")
 add_pure_kernel(idx2f_tab    "indexer2f/idx2f_tab.cu")
 add_pure_kernel(idx2f_cand   "indexer2f/idx2f_cand.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
+target_compile_options(fpr_k_idx2f_cand PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda --ptxas-options=--register-usage-level=10>)
 add_pure_kernel(idx2f_fcand8 "indexer2f/idx2f_fcand8.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
+target_compile_options(fpr_k_idx2f_fcand8 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda --ptxas-options=--register-usage-level=10>)
 add_pure_kernel(idx2f_pf4    "indexer2f/idx2f_pf4.cu" INCLUDES "${CUTLASS_INC}" LIBS CUDA::cuda_driver)
+target_compile_options(fpr_k_idx2f_pf4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda --ptxas-options=--register-usage-level=10>)
 add_pure_kernel(idx2f_topk   "indexer2f/idx2f_topk.cu")
+target_compile_options(fpr_k_idx2f_topk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -Xptxas=-O3>)
+add_pure_kernel(idx2f_topk4  "indexer2f/idx2f_topk4.cu")
+target_compile_options(fpr_k_idx2f_topk4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -Xptxas=-O3>)
 add_pure_kernel(moe_x2       "moe_x2/moe_x2.cu"
                 DEFS X2_PRE=0 X2_W8=1 X2_ASC=0 X2_W8G2=1 X2_G2_FIXED=1 X2_G2_FSCALE=4
+                     X2_FASTEPI=1 X2_SLDS=1 X2_G2CH=9 X2_G1_PTH128=1 X2_G1_CREG=160
+                     X2_G2_PTH128=1 X2_EARLY_ARR=1 X2_G2_PS=1 X2_G2_MAXN=48
+                     X2_G2_NOINL_HI=1 X2_GQ8_CS=2 MX_L2P_W1=0 MX_SPOL=2 MX_PDL=1
                 LIBS CUDA::cuda_driver)
 add_pure_kernel(moe_v4       "moe_v4/moe_v4_cabi.cu" LIBS CUDA::cuda_driver)
 add_pure_kernel(moe_v4r      "moe_v4/route2_cabi.cu")
+
+# Batch C: Bare-metal Hopper C1 Megakernels (40-layer QGMMA k=7 + 3-layer DSpark k=7 + c1idx_host, ZERO torch/Python!)
+add_pure_kernel(c1mega_k7    "c1mega/srv8m/c1mega_s8mc_k7.cu" LIBS CUDA::cuda_driver)
+add_pure_kernel(c1d_k7       "hsdtail/c1d_s8m3_r11_k7.cu" INCLUDES "${KERNELS_DIR}/c1mega/srv8m" LIBS CUDA::cuda_driver)
+add_pure_kernel(c1idx_host   "c1mega/srv8m/c1idx_host.cu" DEFS C1M_NRM=8 C1IDX_NO_UNI=1 LIBS CUDA::cuda_driver)
 
 add_executable(test_m3 "${FPR_ROOT}/pure_cxx/test_m3.cpp")
 target_include_directories(test_m3 PRIVATE "${FPR_ROOT}/core/src/runtime" "${FPR_ROOT}/engine/mixed_cxx")

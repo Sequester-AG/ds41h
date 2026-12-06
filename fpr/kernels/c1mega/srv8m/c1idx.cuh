@@ -2108,7 +2108,7 @@ __device__ void x2_row(const IxLayer& L, int n, int smo, int tid, Ring& R, unsig
     for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const int ex = tceil_log2(__fmul_rn(fmaxf(am, 1e-4f), 1.0f / 448.0f));
     const float inv = pow2i(-ex);
-    uint8_t* kb = L.kidx + pg * L.pstride;
+    uint8_t* kb = L.kidx + pg * L.s.kstride;
     const unsigned lo = f2e4m3x2(__fmul_rn(k[0], inv), __fmul_rn(k[1], inv)), hi = f2e4m3x2(__fmul_rn(k[2], inv), __fmul_rn(k[3], inv));
     *reinterpret_cast<unsigned*>(kb + ps * 128 + 4 * lane) = (lo & 0xffffu) | (hi << 16);
     if (lane == 0) *reinterpret_cast<float*>(kb + (long long)L.s.bs * 128 + ps * 4) = pow2i(ex);

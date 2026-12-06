@@ -157,11 +157,75 @@ __device__ __forceinline__ float compute_log_p(
     return log_p;
 }
 
+struct OnlineSoft {
+    float m;
+    float s;
+};
+
+__device__ __forceinline__ OnlineSoft merge_online_soft(OnlineSoft a, OnlineSoft b) {
+    if (b.m == -INFINITY) return a;
+    if (a.m == -INFINITY) return b;
+    float mx = fmaxf(a.m, b.m);
+    float sm = a.s * __expf(a.m - mx) + b.s * __expf(b.m - mx);
+    return {mx, sm};
+}
+
+__device__ __forceinline__ OnlineSoft block_reduce_online_soft(OnlineSoft v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        OnlineSoft o{__shfl_xor_sync(0xffffffffu, v.m, off), __shfl_xor_sync(0xffffffffu, v.s, off)};
+        v = merge_online_soft(v, o);
+    }
+    __shared__ float s_m[kWarpsPerBlock];
+    __shared__ float s_s[kWarpsPerBlock];
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        s_m[warp] = v.m;
+        s_s[warp] = v.s;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        OnlineSoft w = (lane < kWarpsPerBlock) ? OnlineSoft{s_m[lane], s_s[lane]} : OnlineSoft{-INFINITY, 0.0f};
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            OnlineSoft o{__shfl_xor_sync(0xffffffffu, w.m, off), __shfl_xor_sync(0xffffffffu, w.s, off)};
+            w = merge_online_soft(w, o);
+        }
+        if (lane == 0) {
+            s_m[0] = w.m;
+            s_s[0] = w.s;
+        }
+    }
+    __syncthreads();
+    return {s_m[0], s_s[0]};
+}
+
+__device__ __forceinline__ uint4 ptx_ld_cs_v4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void unpack_bf16x8(const uint4 raw, float out[8]) {
+    out[0] = __uint_as_float(raw.x << 16);
+    out[1] = __uint_as_float(raw.x & 0xffff0000u);
+    out[2] = __uint_as_float(raw.y << 16);
+    out[3] = __uint_as_float(raw.y & 0xffff0000u);
+    out[4] = __uint_as_float(raw.z << 16);
+    out[5] = __uint_as_float(raw.z & 0xffff0000u);
+    out[6] = __uint_as_float(raw.w << 16);
+    out[7] = __uint_as_float(raw.w & 0xffff0000u);
+}
+
 // ============================================================================
-// Verification kernels
+// Verification kernels (vectorized uint4 16B loads + single-pass online softmax)
 // ============================================================================
 
-__global__ void k_verify_stats_bf16(
+template <bool HAS_MASK>
+__global__ void __launch_bounds__(kBlockThreads) k_verify_stats_bf16(
     float* __restrict__ out,
     const __nv_bfloat16* __restrict__ logits, int64_t logits_stride,
     const int64_t* __restrict__ draft_tok, int T,
@@ -174,37 +238,84 @@ __global__ void k_verify_stats_bf16(
 
     int32_t req = row_req[row];
     float temp = temp_ptr[req];
-    float t = (temp > 0.0f) ? temp : 1.0f;
+    const bool greedy = (temp == 0.0f);
+    const float inv_t = (!greedy && temp != 1.0f) ? (1.0f / temp) : 1.0f;
     const __nv_bfloat16* row_logits = logits + row * logits_stride;
 
-    // Pass 1: find max (and argmax for greedy)
     ValIdx best{-INFINITY, vocab_start};
-    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-        int gtok = vocab_start + i;
-        float x = token_allowed(bitmask, bm_stride, row, gtok)
-                      ? div_t(__bfloat162float(row_logits[i]), t)
-                      : -INFINITY;
-        best = reduce_max_val_idx(best, {x, gtok});
-    }
-    best = block_reduce_argmax(best);
+    OnlineSoft os{-INFINITY, 0.0f};
 
-    float s_out = 0.0f;
-    if (temp == 0.0f) {
-        s_out = float(best.idx);
-    } else {
-        float sum_exp = 0.0f;
-        if (best.val > -INFINITY) {
-            for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-                int gtok = vocab_start + i;
-                float x = token_allowed(bitmask, bm_stride, row, gtok)
-                              ? div_t(__bfloat162float(row_logits[i]), t)
-                              : -INFINITY;
-                if (x > -INFINITY) {
-                    sum_exp += expf(x - best.val);
+    const bool vec_ok = ((local_vocab & 7) == 0) && ((reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0);
+    if (vec_ok) {
+        const uint4* v_logits = reinterpret_cast<const uint4*>(row_logits);
+        const int nvec = local_vocab >> 3;
+        for (int vi = threadIdx.x; vi < nvec; vi += blockDim.x) {
+            const uint4 raw = ptx_ld_cs_v4(v_logits + vi);
+            float vf[8];
+            unpack_bf16x8(raw, vf);
+            const int base_i = vi << 3;
+            uint32_t mask8 = 0xFFu;
+            if constexpr (HAS_MASK) {
+                const int g0 = vocab_start + base_i;
+                const int32_t w = bitmask[row * bm_stride + (g0 >> 5)];
+                mask8 = (static_cast<uint32_t>(w) >> (g0 & 31)) & 0xFFu;
+            }
+            if (greedy) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    if (!HAS_MASK || ((mask8 >> u) & 1u)) {
+                        float x = vf[u];
+                        if (!isnan(x) && (x > best.val || (x == best.val && (vocab_start + base_i + u) < best.idx))) {
+                            best.val = x;
+                            best.idx = vocab_start + base_i + u;
+                        }
+                    }
+                }
+            } else {
+                float lm = -INFINITY;
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    if (!HAS_MASK || ((mask8 >> u) & 1u)) {
+                        float x = vf[u] * inv_t;
+                        vf[u] = x;
+                        lm = fmaxf(lm, x);
+                    } else {
+                        vf[u] = -INFINITY;
+                    }
+                }
+                if (lm > -INFINITY) {
+                    float ls = 0.0f;
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        if (vf[u] > -INFINITY) ls += __expf(vf[u] - lm);
+                    }
+                    os = merge_online_soft(os, {lm, ls});
                 }
             }
         }
-        s_out = block_reduce_sum(sum_exp);
+    } else {
+        for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            int gtok = vocab_start + i;
+            bool ok = !HAS_MASK || token_allowed(bitmask, bm_stride, row, gtok);
+            float x = ok ? (__bfloat162float(row_logits[i]) * inv_t) : -INFINITY;
+            if (greedy) {
+                best = reduce_max_val_idx(best, {x, gtok});
+            } else if (x > -INFINITY) {
+                os = merge_online_soft(os, {x, 1.0f});
+            }
+        }
+    }
+
+    float m_out = -INFINITY;
+    float s_out = 0.0f;
+    if (greedy) {
+        best = block_reduce_argmax(best);
+        m_out = best.val;
+        s_out = float(best.idx);
+    } else {
+        os = block_reduce_online_soft(os);
+        m_out = os.m;
+        s_out = os.s;
     }
 
     if (threadIdx.x == 0) {
@@ -213,19 +324,20 @@ __global__ void k_verify_stats_bf16(
             int64_t dtok = draft_tok[row + 1];
             int64_t loc = dtok - vocab_start;
             if (loc >= 0 && loc < local_vocab) {
-                if (token_allowed(bitmask, bm_stride, row, int(dtok))) {
-                    owned = __bfloat162float(row_logits[loc]) / t;
+                if (!HAS_MASK || token_allowed(bitmask, bm_stride, row, int(dtok))) {
+                    owned = __bfloat162float(row_logits[loc]) * inv_t;
                 }
             }
         }
         float* o = out + row * kSamplerWsV;
-        o[0] = best.val;
+        o[0] = m_out;
         o[1] = s_out;
         o[2] = owned;
     }
 }
 
-__global__ void k_verify_mass_bf16(
+template <bool HAS_MASK>
+__global__ void __launch_bounds__(kBlockThreads) k_verify_mass_bf16(
     float* __restrict__ out,
     const float* __restrict__ g1,
     const __nv_bfloat16* __restrict__ logits, int64_t logits_stride,
@@ -265,21 +377,47 @@ __global__ void k_verify_mass_bf16(
     }
     __syncthreads();
 
-    float p_tau = s_p_tau;
-    float lse = s_lse;
-    float d_lse = s_dlse;
+    const float p_tau = s_p_tau;
+    const float lse = s_lse;
+    const float d_lse = s_dlse;
+    const float inv_t = (temp != 1.0f) ? (1.0f / temp) : 1.0f;
     const __nv_bfloat16* row_logits = logits + row * logits_stride;
     const __nv_bfloat16* row_cache = cache + req * cache_stride_0 + step * cache_stride_1;
 
     float mass = 0.0f;
-    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-        int gtok = vocab_start + i;
-        float x = token_allowed(bitmask, bm_stride, row, gtok)
-                      ? div_t(__bfloat162float(row_logits[i]), temp)
-                      : -INFINITY;
-        float d_lp = div_t(__bfloat162float(row_cache[i]), temp) - d_lse;
-        float diff = p_tau * expf(x - lse) - expf(d_lp);
-        if (diff > 0.0f) mass += diff;
+    const bool vec_ok = ((local_vocab & 7) == 0) &&
+                        (((reinterpret_cast<uintptr_t>(row_logits) | reinterpret_cast<uintptr_t>(row_cache)) & 15u) == 0);
+    if (vec_ok) {
+        const uint4* vl = reinterpret_cast<const uint4*>(row_logits);
+        const uint4* vc = reinterpret_cast<const uint4*>(row_cache);
+        const int nvec = local_vocab >> 3;
+        for (int vi = threadIdx.x; vi < nvec; vi += blockDim.x) {
+            float fl[8], fc[8];
+            unpack_bf16x8(ptx_ld_cs_v4(vl + vi), fl);
+            unpack_bf16x8(ptx_ld_cs_v4(vc + vi), fc);
+            uint32_t mask8 = 0xFFu;
+            if constexpr (HAS_MASK) {
+                const int g0 = vocab_start + (vi << 3);
+                mask8 = (static_cast<uint32_t>(bitmask[row * bm_stride + (g0 >> 5)]) >> (g0 & 31)) & 0xFFu;
+            }
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                float d_lp = fc[u] * inv_t - d_lse;
+                float t_prob = (!HAS_MASK || ((mask8 >> u) & 1u)) ? (p_tau * __expf(fl[u] * inv_t - lse)) : 0.0f;
+                float diff = t_prob - __expf(d_lp);
+                if (diff > 0.0f) mass += diff;
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            int gtok = vocab_start + i;
+            float x = (!HAS_MASK || token_allowed(bitmask, bm_stride, row, gtok))
+                          ? (__bfloat162float(row_logits[i]) * inv_t)
+                          : -INFINITY;
+            float d_lp = __bfloat162float(row_cache[i]) * inv_t - d_lse;
+            float diff = p_tau * __expf(x - lse) - __expf(d_lp);
+            if (diff > 0.0f) mass += diff;
+        }
     }
     float total_mass = block_reduce_sum(mass);
     if (threadIdx.x == 0) {
@@ -377,7 +515,8 @@ __global__ void k_verify_decide(
     tau[r] = static_cast<int32_t>(start + accepted);
 }
 
-__global__ void k_verify_resample_bf16(
+template <bool HAS_MASK>
+__global__ void __launch_bounds__(kBlockThreads) k_verify_resample_bf16(
     float* __restrict__ out3,
     const int32_t* __restrict__ tau,
     const float* __restrict__ g1,
@@ -431,28 +570,70 @@ __global__ void k_verify_resample_bf16(
     }
     __syncthreads();
 
-    float log_p = s_log_p;
-    float lse = s_lse;
-    float d_lse = s_dlse;
+    const float log_p = s_log_p;
+    const float lse = s_lse;
+    const float d_lse = s_dlse;
+    const float inv_t = (temp != 1.0f) ? (1.0f / temp) : 1.0f;
+    const uint32_t h_base = murmur3_hash32_prefix(seed, pos, false, 0u);
     const __nv_bfloat16* row_logits = logits + row * logits_stride;
     const __nv_bfloat16* row_cache = use_draft ? (cache + req * cache_stride_0 + step * cache_stride_1) : nullptr;
 
     ValIdx best{-INFINITY, vocab_start};
-    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-        int gtok = vocab_start + i;
-        float x = token_allowed(bitmask, bm_stride, row, gtok)
-                      ? div_t(__bfloat162float(row_logits[i]), temp)
-                      : -INFINITY;
-        float residual = x;
-        if (use_draft) {
-            float t_lp = x - lse;
-            float d_lp = div_t(__bfloat162float(row_cache[i]), temp) - d_lse;
-            float shifted = t_lp + log_p;
-            float ratio = expf(d_lp - shifted);
-            residual = (ratio < 1.0f) ? (shifted + log1pf(-ratio)) : -INFINITY;
+    const bool vec_ok = ((local_vocab & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0) &&
+                        (!use_draft || ((reinterpret_cast<uintptr_t>(row_cache) & 15u) == 0));
+    if (vec_ok) {
+        const uint4* vl = reinterpret_cast<const uint4*>(row_logits);
+        const uint4* vc = use_draft ? reinterpret_cast<const uint4*>(row_cache) : nullptr;
+        const int nvec = local_vocab >> 3;
+        for (int vi = threadIdx.x; vi < nvec; vi += blockDim.x) {
+            float fl[8], fc[8];
+            unpack_bf16x8(ptx_ld_cs_v4(vl + vi), fl);
+            if (use_draft) unpack_bf16x8(ptx_ld_cs_v4(vc + vi), fc);
+            const int base_i = vi << 3;
+            uint32_t mask8 = 0xFFu;
+            if constexpr (HAS_MASK) {
+                const int g0 = vocab_start + base_i;
+                mask8 = (static_cast<uint32_t>(bitmask[row * bm_stride + (g0 >> 5)]) >> (g0 & 31)) & 0xFFu;
+            }
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int gtok = vocab_start + base_i + u;
+                float x = (!HAS_MASK || ((mask8 >> u) & 1u)) ? (fl[u] * inv_t) : -INFINITY;
+                float residual = x;
+                if (use_draft) {
+                    float t_lp = x - lse;
+                    float d_lp = fc[u] * inv_t - d_lse;
+                    float shifted = t_lp + log_p;
+                    float ratio = __expf(d_lp - shifted);
+                    residual = (ratio < 1.0f) ? (shifted + log1pf(-ratio)) : -INFINITY;
+                }
+                if (residual > -INFINITY) {
+                    float val = residual + gumbel_noise32_from_prefix(h_base, static_cast<uint32_t>(gtok));
+                    if (!isnan(val) && (val > best.val || (val == best.val && gtok < best.idx))) {
+                        best.val = val;
+                        best.idx = gtok;
+                    }
+                }
+            }
         }
-        float nz = gumbel_noise32(seed, pos, static_cast<uint32_t>(gtok), false);
-        best = reduce_max_val_idx(best, {residual + nz, gtok});
+    } else {
+        for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            int gtok = vocab_start + i;
+            float x = (!HAS_MASK || token_allowed(bitmask, bm_stride, row, gtok))
+                          ? (__bfloat162float(row_logits[i]) * inv_t)
+                          : -INFINITY;
+            float residual = x;
+            if (use_draft) {
+                float t_lp = x - lse;
+                float d_lp = __bfloat162float(row_cache[i]) * inv_t - d_lse;
+                float shifted = t_lp + log_p;
+                float ratio = __expf(d_lp - shifted);
+                residual = (ratio < 1.0f) ? (shifted + log1pf(-ratio)) : -INFINITY;
+            }
+            float nz = gumbel_noise32_from_prefix(h_base, static_cast<uint32_t>(gtok));
+            best = reduce_max_val_idx(best, {residual + nz, gtok});
+        }
     }
     best = block_reduce_argmax(best);
     if (threadIdx.x == 0) {
@@ -585,6 +766,137 @@ __global__ void k_draft3_local_bf16(
     }
 }
 
+// Single-pass vectorized uint4 draft3_local with in-register Murmur3 Gumbel noise + online softmax!
+// Eliminates the 232 MB k_draft_noise HBM buffer write+read and eliminates the 2nd pass over base+bias!
+__global__ void __launch_bounds__(kBlockThreads) k_draft3_local_fused_bf16(
+    float* __restrict__ d_out,
+    const __nv_bfloat16* __restrict__ base, int64_t base_stride,
+    const __nv_bfloat16* __restrict__ bias, int64_t bias_stride,
+    __nv_bfloat16* __restrict__ cache, int64_t cache_stride_0, int64_t cache_stride_1, int col,
+    const int32_t* __restrict__ idx, int64_t idx_stride,
+    const int64_t* __restrict__ sample_pos, int64_t pos_stride,
+    const int64_t* __restrict__ seeds,
+    const float* __restrict__ temp_ptr,
+    int rows, int local_vocab, int vocab_start) {
+    int64_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    int64_t req = idx[row * idx_stride];
+    bool valid = (req >= 0);
+    float temp = valid ? temp_ptr[req] : 0.0f;
+    const bool greedy = (temp == 0.0f);
+    const float inv_t = (!greedy && temp != 1.0f) ? (1.0f / temp) : 1.0f;
+    const uint32_t h_base = (!greedy && valid)
+        ? murmur3_hash32_prefix(seeds[req], sample_pos[row * pos_stride] - 1, true, 0u)
+        : 0u;
+
+    const __nv_bfloat16* row_base = base + row * base_stride;
+    const __nv_bfloat16* row_bias = bias + row * bias_stride;
+    __nv_bfloat16* row_cache = valid ? (cache + req * cache_stride_0 + int64_t(col) * cache_stride_1) : nullptr;
+
+    ValIdx best{-INFINITY, vocab_start};
+    OnlineSoft os{-INFINITY, 0.0f};
+
+    const bool vec_ok = ((local_vocab & 7) == 0) &&
+                        (((reinterpret_cast<uintptr_t>(row_base) | reinterpret_cast<uintptr_t>(row_bias)) & 15u) == 0) &&
+                        (!valid || ((reinterpret_cast<uintptr_t>(row_cache) & 15u) == 0));
+    if (vec_ok) {
+        const uint4* vbase = reinterpret_cast<const uint4*>(row_base);
+        const uint4* vbias = reinterpret_cast<const uint4*>(row_bias);
+        uint4* vcache = row_cache ? reinterpret_cast<uint4*>(row_cache) : nullptr;
+        const int nvec = local_vocab >> 3;
+        for (int vi = threadIdx.x; vi < nvec; vi += blockDim.x) {
+            float fb[8], fw[8];
+            unpack_bf16x8(ptx_ld_cs_v4(vbase + vi), fb);
+            unpack_bf16x8(ptx_ld_cs_v4(vbias + vi), fw);
+            const int base_i = vi << 3;
+            __nv_bfloat16 lg_b[8];
+            float lg_f[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                lg_b[u] = __float2bfloat16_rn(fb[u] + fw[u]);
+                lg_f[u] = __bfloat162float(lg_b[u]);
+            }
+            if (greedy) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    float x = lg_f[u];
+                    const int gtok = vocab_start + base_i + u;
+                    if (!isnan(x) && (x > best.val || (x == best.val && gtok < best.idx))) {
+                        best.val = x;
+                        best.idx = gtok;
+                    }
+                }
+            } else {
+                if (vcache) {
+                    uint4 out4;
+                    out4.x = *reinterpret_cast<const uint32_t*>(&lg_b[0]);
+                    out4.y = *reinterpret_cast<const uint32_t*>(&lg_b[2]);
+                    out4.z = *reinterpret_cast<const uint32_t*>(&lg_b[4]);
+                    out4.w = *reinterpret_cast<const uint32_t*>(&lg_b[6]);
+                    vcache[vi] = out4;
+                }
+                float lm = -INFINITY;
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    float lt = lg_f[u] * inv_t;
+                    lg_f[u] = lt;
+                    lm = fmaxf(lm, lt);
+                }
+                float ls = 0.0f;
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int gtok = vocab_start + base_i + u;
+                    ls += __expf(lg_f[u] - lm);
+                    float x = lg_f[u] + gumbel_noise32_from_prefix(h_base, static_cast<uint32_t>(gtok));
+                    if (!isnan(x) && (x > best.val || (x == best.val && gtok < best.idx))) {
+                        best.val = x;
+                        best.idx = gtok;
+                    }
+                }
+                os = merge_online_soft(os, {lm, ls});
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            __nv_bfloat16 lg_bf16 = __float2bfloat16_rn(__bfloat162float(row_base[i]) + __bfloat162float(row_bias[i]));
+            float lg = __bfloat162float(lg_bf16);
+            float x = lg;
+            if (!greedy) {
+                if (valid) row_cache[i] = lg_bf16;
+                float lt = lg * inv_t;
+                os = merge_online_soft(os, {lt, 1.0f});
+                x = lt + gumbel_noise32_from_prefix(h_base, static_cast<uint32_t>(vocab_start + i));
+            }
+            best = reduce_max_val_idx(best, {x, vocab_start + i});
+        }
+    }
+
+    best = block_reduce_argmax(best);
+    float m_out = 0.0f;
+    float s_out = 1.0f;
+    if (!greedy) {
+        os = block_reduce_online_soft(os);
+        m_out = os.m;
+        s_out = os.s;
+    }
+
+    if (threadIdx.x == 0) {
+        int win_loc = best.idx - vocab_start;
+        float win_lg = -INFINITY;
+        if (win_loc >= 0 && win_loc < local_vocab) {
+            __nv_bfloat16 lg_bf16 = __float2bfloat16_rn(__bfloat162float(row_base[win_loc]) + __bfloat162float(row_bias[win_loc]));
+            win_lg = __bfloat162float(lg_bf16);
+        }
+        float* o = d_out + row * kSamplerWsD;
+        o[0] = best.val;
+        o[1] = float(best.idx);
+        o[2] = win_lg;
+        o[3] = m_out;
+        o[4] = s_out;
+    }
+}
+
 __global__ void k_draft_combine_bf16(
     const float* __restrict__ gathered, int rows,
     int64_t* __restrict__ draft_tokens, int64_t tokens_stride, int col,
@@ -633,8 +945,16 @@ __global__ void k_draft_combine_bf16(
     __syncthreads();
 
     int64_t tok = s_token;
-    for (int i = threadIdx.x; i < rank; i += blockDim.x) {
-        emb_out[row * emb_stride + i] = w1[tok * rank + i];
+    if ((rank & 7) == 0 && ((reinterpret_cast<uintptr_t>(emb_out + row * emb_stride) |
+                             reinterpret_cast<uintptr_t>(w1 + tok * rank)) & 15u) == 0) {
+        const uint4* src = reinterpret_cast<const uint4*>(w1 + tok * rank);
+        uint4* dst = reinterpret_cast<uint4*>(emb_out + row * emb_stride);
+        const int nvec = rank >> 3;
+        for (int i = threadIdx.x; i < nvec; i += blockDim.x) dst[i] = src[i];
+    } else {
+        for (int i = threadIdx.x; i < rank; i += blockDim.x) {
+            emb_out[row * emb_stride + i] = w1[tok * rank + i];
+        }
     }
 }
 
@@ -646,9 +966,15 @@ void sampler_verify_stats_bf16(
     const int32_t* bitmask, int64_t bm_stride, int local_vocab, int vocab_start,
     cudaStream_t stream) {
     if (T <= 0) return;
-    k_verify_stats_bf16<<<T, kBlockThreads, 0, stream>>>(
-        out_stats, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
-        draft_tok, T, row_req, temp, bitmask, bm_stride, local_vocab, vocab_start);
+    if (bitmask) {
+        k_verify_stats_bf16<true><<<T, kBlockThreads, 0, stream>>>(
+            out_stats, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
+            draft_tok, T, row_req, temp, bitmask, bm_stride, local_vocab, vocab_start);
+    } else {
+        k_verify_stats_bf16<false><<<T, kBlockThreads, 0, stream>>>(
+            out_stats, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
+            draft_tok, T, row_req, temp, nullptr, 0, local_vocab, vocab_start);
+    }
 }
 
 void sampler_verify_mass_bf16(
@@ -659,11 +985,19 @@ void sampler_verify_mass_bf16(
     const float* temp, const int32_t* bitmask, int64_t bm_stride,
     int local_vocab, int vocab_start, int n_spec, int TP, cudaStream_t stream) {
     if (T <= 0) return;
-    k_verify_mass_bf16<<<T, kBlockThreads, 0, stream>>>(
-        out_resid, g1, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
-        static_cast<const __nv_bfloat16*>(cache_bf16), cache_stride_0, cache_stride_1,
-        vp_logit, vp_lse, vp_stride, draft_tok, T, row_req, row_local, temp,
-        bitmask, bm_stride, local_vocab, vocab_start, n_spec, TP);
+    if (bitmask) {
+        k_verify_mass_bf16<true><<<T, kBlockThreads, 0, stream>>>(
+            out_resid, g1, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
+            static_cast<const __nv_bfloat16*>(cache_bf16), cache_stride_0, cache_stride_1,
+            vp_logit, vp_lse, vp_stride, draft_tok, T, row_req, row_local, temp,
+            bitmask, bm_stride, local_vocab, vocab_start, n_spec, TP);
+    } else {
+        k_verify_mass_bf16<false><<<T, kBlockThreads, 0, stream>>>(
+            out_resid, g1, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
+            static_cast<const __nv_bfloat16*>(cache_bf16), cache_stride_0, cache_stride_1,
+            vp_logit, vp_lse, vp_stride, draft_tok, T, row_req, row_local, temp,
+            nullptr, 0, local_vocab, vocab_start, n_spec, TP);
+    }
 }
 
 void sampler_verify_decide(
@@ -688,11 +1022,19 @@ void sampler_verify_resample_bf16(
     const int32_t* bitmask, int64_t bm_stride,
     int num_reqs, int local_vocab, int vocab_start, int TP, cudaStream_t stream) {
     if (num_reqs <= 0) return;
-    k_verify_resample_bf16<<<num_reqs, kBlockThreads, 0, stream>>>(
-        out3, tau, g1, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
-        static_cast<const __nv_bfloat16*>(cache_bf16), cache_stride_0, cache_stride_1,
-        vp_logit, vp_lse, vp_stride, draft_tok, T, row_req, row_local, pos, temp, seeds,
-        bitmask, bm_stride, num_reqs, local_vocab, vocab_start, TP);
+    if (bitmask) {
+        k_verify_resample_bf16<true><<<num_reqs, kBlockThreads, 0, stream>>>(
+            out3, tau, g1, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
+            static_cast<const __nv_bfloat16*>(cache_bf16), cache_stride_0, cache_stride_1,
+            vp_logit, vp_lse, vp_stride, draft_tok, T, row_req, row_local, pos, temp, seeds,
+            bitmask, bm_stride, num_reqs, local_vocab, vocab_start, TP);
+    } else {
+        k_verify_resample_bf16<false><<<num_reqs, kBlockThreads, 0, stream>>>(
+            out3, tau, g1, static_cast<const __nv_bfloat16*>(logits_bf16), logits_stride,
+            static_cast<const __nv_bfloat16*>(cache_bf16), cache_stride_0, cache_stride_1,
+            vp_logit, vp_lse, vp_stride, draft_tok, T, row_req, row_local, pos, temp, seeds,
+            nullptr, 0, num_reqs, local_vocab, vocab_start, TP);
+    }
 }
 
 void sampler_verify_finish(
@@ -732,6 +1074,24 @@ void sampler_draft3_local_bf16(
         static_cast<const __nv_bfloat16*>(bias_bf16), bias_stride,
         noise, noise_stride, static_cast<__nv_bfloat16*>(cache_bf16),
         cache_stride_0, cache_stride_1, col, idx, idx_stride, temp,
+        rows, local_vocab, vocab_start);
+}
+
+void sampler_draft3_local_fused_bf16(
+    float* d_out, const void* base_bf16, int64_t base_stride,
+    const void* bias_bf16, int64_t bias_stride,
+    void* cache_bf16, int64_t cache_stride_0, int64_t cache_stride_1, int col,
+    const int32_t* idx, int64_t idx_stride,
+    const int64_t* sample_pos, int64_t pos_stride,
+    const int64_t* seeds, const float* temp,
+    int rows, int local_vocab, int vocab_start, cudaStream_t stream) {
+    if (rows <= 0) return;
+    k_draft3_local_fused_bf16<<<rows, kBlockThreads, 0, stream>>>(
+        d_out, static_cast<const __nv_bfloat16*>(base_bf16), base_stride,
+        static_cast<const __nv_bfloat16*>(bias_bf16), bias_stride,
+        static_cast<__nv_bfloat16*>(cache_bf16),
+        cache_stride_0, cache_stride_1, col, idx, idx_stride,
+        sample_pos, pos_stride, seeds, temp,
         rows, local_vocab, vocab_start);
 }
 

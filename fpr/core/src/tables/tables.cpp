@@ -45,9 +45,23 @@ Status build_step_batch(const StepPlan& plan, const KVViews& kv, int64_t bt, int
   sb.rank = rank;
   sb.step = plan.step;
   std::vector<const SeqWork*> work;
-  for (const SeqWork& w : plan.work) if (w.rank == rank) work.push_back(&w);
+  work.reserve(plan.work.size());
+  int64_t total_rows_est = 0;
+  for (const SeqWork& w : plan.work) {
+    if (w.rank == rank) {
+      work.push_back(&w);
+      total_rows_est += w.n;
+    }
+  }
   std::stable_sort(work.begin(), work.end(),
                    [](const SeqWork* a, const SeqWork* b) { return (a->kind != "decode") < (b->kind != "decode"); });
+  sb.seqs.reserve(work.size());
+  sb.seq_slot.reserve((size_t)total_rows_est);
+  sb.positions.reserve((size_t)total_rows_est);
+  sb.paged_slot.reserve((size_t)total_rows_est);
+  sb.window_slot.reserve((size_t)total_rows_est);
+  sb.tail_rows.reserve((size_t)total_rows_est);
+  sb.sample_rows.reserve((size_t)total_rows_est);
   int64_t row = 0;
   for (const SeqWork* wp : work) {
     const SeqWork& w = *wp;
@@ -106,10 +120,16 @@ Status build_step_batch(const StepPlan& plan, const KVViews& kv, int64_t bt, int
         if (!np_idx(fdiv(p, bt), (int64_t)pages.size(), &ix)) return bad(err, "build_step_batch: page index out of range");
         sb.paged_slot.push_back(pages[(size_t)ix] * bt + pmod(p, bt));
       }
+      int64_t last_wblk = -1, last_wpg = -1;
       for (int64_t p = w.start; p < w.start + w.n; ++p) {
-        const int64_t i = win.find(fdiv(p, wt));
-        if (i < 0) return bad(err, "build_step_batch: window block missing (KeyError) for " + w.rid);
-        sb.window_slot.push_back(win.items[(size_t)i].second * wt + pmod(p, wt));
+        const int64_t wb = fdiv(p, wt);
+        if (wb != last_wblk) {
+          const int64_t i = win.find(wb);
+          if (i < 0) return bad(err, "build_step_batch: window block missing (KeyError) for " + w.rid);
+          last_wblk = wb;
+          last_wpg = win.items[(size_t)i].second;
+        }
+        sb.window_slot.push_back(last_wpg * wt + pmod(p, wt));
       }
     }
     if (helper) se.tail_row0 = (int32_t)(row + w.n);              // helpers: layers 0..20 only, nothing sampled

@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <mutex>
 #include <set>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fpr {
 namespace core {
@@ -510,14 +513,25 @@ SchedOut Lifecycle::schedule(double ts, double wall) {
     }
     if (cfg_.log_stats) prefix_stats_.record(r->num_tokens(), st.cached_tokens, resumed);
   }
-  // the plan as vLLM's SchedulerOutput
+  // the plan as vLLM's SchedulerOutput (O(N) hash-indexed, zero O(N^2) Rid scans!)
+  std::unordered_map<std::string_view, size_t> sched_idx;
+  std::unordered_map<std::string_view, size_t> spec_idx;
+  if (so.has_plan) {
+    const size_t nwork = so.plan.work.size();
+    so.num_scheduled.reserve(nwork);
+    so.spec.reserve(nwork);
+    sched_idx.reserve(nwork * 2 + 8);
+    spec_idx.reserve(nwork * 2 + 8);
+  }
   auto bump = [&](const Rid& rid, int64_t n) {
-    for (auto& kv : so.num_scheduled)
-      if (kv.first == rid) {
-        kv.second += n;
-        return;
-      }
+    auto it = sched_idx.find(std::string_view(rid));
+    if (it != sched_idx.end()) {
+      so.num_scheduled[it->second].second += n;
+      return;
+    }
+    const size_t pos = so.num_scheduled.size();
     so.num_scheduled.emplace_back(rid, n);
+    sched_idx.emplace(std::string_view(so.num_scheduled[pos].first), pos);
   };
   if (so.has_plan) {
     for (const auto& w : so.plan.work) {
@@ -537,13 +551,18 @@ SchedOut Lifecycle::schedule(double ts, double wall) {
         int64_t ns = w.n - 1;
         if (ns > 0) {
           std::vector<int32_t> d;
+          d.reserve((size_t)ns);
           if (r->use_so())
             for (int64_t j = 0; j < ns && j < (int64_t)r->spec_token_ids.size(); ++j) d.push_back(r->spec_token_ids[j]);
           while ((int64_t)d.size() < ns) d.push_back(-1);
-          bool found = false;
-          for (auto& kv : so.spec)
-            if (kv.first == w.rid) { kv.second = d; found = true; }
-          if (!found) so.spec.emplace_back(w.rid, d);
+          auto sit = spec_idx.find(std::string_view(w.rid));
+          if (sit != spec_idx.end()) {
+            so.spec[sit->second].second = std::move(d);
+          } else {
+            const size_t pos = so.spec.size();
+            so.spec.emplace_back(w.rid, std::move(d));
+            spec_idx.emplace(std::string_view(so.spec[pos].first), pos);
+          }
         }
         r->spec_token_ids.clear();
       }
@@ -618,8 +637,14 @@ void Lifecycle::row_tokens(const std::vector<StepBatch>& batches, std::vector<st
     emits->push_back(ForcedEmit{rid, {}, 0, 0});
     return emits->back();
   };
+  size_t total_seqs_hint = 0;
+  for (const auto& sb : batches) total_seqs_hint += sb.seqs.size();
+  prev->reserve(total_seqs_hint);
+  std::unordered_map<std::string_view, size_t> prev_idx;
+  prev_idx.reserve(total_seqs_hint * 2 + 8);
   for (const auto& sb : batches) {
     std::vector<int32_t> toks;
+    toks.reserve((size_t)sb.n_rows);
     for (const auto& se : sb.seqs) {
       auto rit = requests_.find(se.rid);    // ghost fix (2): keep the row shape (token 0), no prev / emit
       if (rit == requests_.end()) {
@@ -684,10 +709,14 @@ void Lifecycle::row_tokens(const std::vector<StepBatch>& batches, std::vector<st
       if (se.start >= 0 && (!se.has_cp || se.cp.owner == sb.rank)) {
         int64_t lo = std::max<int64_t>(0, se.start - 3), hi = std::min<int64_t>(se.start, (int64_t)all.size());
         std::vector<int32_t> p(all.begin() + lo, all.begin() + std::max(lo, hi));
-        bool f = false;
-        for (auto& kv : *prev)
-          if (kv.first == se.rid) { kv.second = p; f = true; }
-        if (!f) prev->emplace_back(se.rid, p);
+        auto pit = prev_idx.find(std::string_view(se.rid));
+        if (pit != prev_idx.end()) {
+          (*prev)[pit->second].second = std::move(p);
+        } else {
+          const size_t pos = prev->size();
+          prev->emplace_back(se.rid, std::move(p));
+          prev_idx.emplace(std::string_view((*prev)[pos].first), pos);
+        }
       }
     }
     rows->push_back(std::move(toks));
@@ -800,17 +829,35 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
 UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, double mono_rs,
                                         const std::function<double()>& next_ts) {
   UpdateOut res;
-  // PhysScheduler._phys_update: output counts before vLLM's update
-  std::vector<std::pair<Rid, int64_t>> before;
-  if (so.has_plan)
-    for (const auto& w : so.plan.work) {
-      auto it = requests_.find(w.rid);
-      if (it == requests_.end()) continue;
-      bool f = false;
-      for (auto& b : before)
-        if (b.first == w.rid) { b.second = it->second->num_output_tokens(); f = true; }
-      if (!f) before.emplace_back(w.rid, it->second->num_output_tokens());
+  // PhysScheduler._phys_update: record pre-update output counts directly by index (0 unordered_map allocs!)
+  std::vector<int64_t> before_cnt;
+  std::vector<VReq*> sched_req;
+  sched_req.resize(so.num_scheduled.size(), nullptr);
+  before_cnt.resize(so.num_scheduled.size(), -1);
+  for (size_t i = 0; i < so.num_scheduled.size(); ++i) {
+    auto it = requests_.find(so.num_scheduled[i].first);
+    if (it != requests_.end()) {
+      sched_req[i] = it->second.get();
+      before_cnt[i] = it->second->num_output_tokens();
     }
+  }
+  const bool fast_mo_order = (mo.req_ids.size() == so.num_scheduled.size());
+  std::unordered_map<std::string_view, size_t> mo_idx_map;
+  if (!fast_mo_order) {
+    mo_idx_map.reserve(mo.req_ids.size() * 2 + 8);
+    for (size_t i = 0; i < mo.req_ids.size(); ++i) mo_idx_map.emplace(std::string_view(mo.req_ids[i]), i);
+  }
+  const bool fast_spec_order = (so.spec.size() == so.num_scheduled.size());
+  std::unordered_map<std::string_view, const std::vector<int32_t>*> spec_map;
+  if (!fast_spec_order && !so.spec.empty()) {
+    spec_map.reserve(so.spec.size() * 2 + 8);
+    for (const auto& s : so.spec) spec_map[std::string_view(s.first)] = &s.second;
+  }
+  std::unordered_map<std::string_view, int64_t> inval_map;
+  if (!so.num_invalid_spec_tokens.empty()) {
+    inval_map.reserve(so.num_invalid_spec_tokens.size() * 2 + 8);
+    for (const auto& kv : so.num_invalid_spec_tokens) inval_map[std::string_view(kv.first)] = kv.second;
+  }
   in_update_ = true;
   // ---- Scheduler.update_from_output
   std::vector<std::pair<int64_t, std::vector<v1::EngineCoreOutput>>> outs;   // client -> outputs (insertion order)
@@ -825,8 +872,7 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
   for (size_t idx_s = 0; idx_s < so.num_scheduled.size(); ++idx_s) {
     const Rid& rid = so.num_scheduled[idx_s].first;
     int64_t n_sched = so.num_scheduled[idx_s].second;
-    auto it = requests_.find(rid);
-    VReq* r = it == requests_.end() ? nullptr : it->second.get();
+    VReq* r = sched_req[idx_s];
     bool stale = false;
     if (r) {
       r->num_in_flight_tokens -= n_sched;
@@ -837,13 +883,32 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
     }
     if (r == nullptr || is_finished(r->status)) continue;
     if (stale && r->drop_stale_output) continue;
-    size_t idx = 0;
-    while (idx < mo.req_ids.size() && mo.req_ids[idx] != rid) ++idx;
-    std::vector<int32_t> gen = idx < mo.sampled.size() ? mo.sampled[idx] : std::vector<int32_t>();
+    size_t idx = mo.req_ids.size();
+    if (fast_mo_order && mo.req_ids[idx_s] == rid) {
+      idx = idx_s;
+    } else {
+      if (mo_idx_map.empty() && !mo.req_ids.empty()) {
+        mo_idx_map.reserve(mo.req_ids.size() * 2 + 8);
+        for (size_t i = 0; i < mo.req_ids.size(); ++i) mo_idx_map.emplace(std::string_view(mo.req_ids[i]), i);
+      }
+      auto mit = mo_idx_map.find(std::string_view(rid));
+      if (mit != mo_idx_map.end()) idx = mit->second;
+    }
+    const bool has_gen = (idx < mo.sampled.size() && !mo.sampled[idx].empty());
+    static const std::vector<int32_t> kEmptyGen;
+    const std::vector<int32_t>& gen = has_gen ? mo.sampled[idx] : kEmptyGen;
     const std::vector<int32_t>* sched_spec = nullptr;
-    for (const auto& s : so.spec)
-      if (s.first == rid) sched_spec = &s.second;
-    if (sched_spec && !sched_spec->empty() && !gen.empty()) {
+    if (fast_spec_order && so.spec[idx_s].first == rid) {
+      sched_spec = &so.spec[idx_s].second;
+    } else if (!so.spec.empty()) {
+      if (spec_map.empty()) {
+        spec_map.reserve(so.spec.size() * 2 + 8);
+        for (const auto& s : so.spec) spec_map[std::string_view(s.first)] = &s.second;
+      }
+      auto sit = spec_map.find(std::string_view(rid));
+      if (sit != spec_map.end()) sched_spec = sit->second;
+    }
+    if (sched_spec && !sched_spec->empty() && has_gen) {
       int64_t nd = (int64_t)sched_spec->size();
       int64_t na = std::max<int64_t>((int64_t)gen.size() - 1, 0);
       int64_t nr = nd - na;
@@ -852,8 +917,10 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
         if (r->num_output_placeholders > 0) r->num_output_placeholders -= nr;
       }
       int64_t inval = 0;
-      for (const auto& kv : so.num_invalid_spec_tokens)
-        if (kv.first == rid) inval = kv.second;
+      if (!inval_map.empty()) {
+        auto iit = inval_map.find(std::string_view(rid));
+        if (iit != inval_map.end()) inval = iit->second;
+      }
       if (cfg_.log_stats && nd) {   // make_spec_decoding_stats
         if (!spec_stats) spec_stats = v1::SpecDecodingStats::make(cfg_.num_spec_tokens);
         spec_stats->observe_draft(nd - (so.num_invalid_spec_tokens.empty() ? 0 : inval), na);
@@ -937,19 +1004,21 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
     if (emit) {
       v1::EngineCoreOutput o;
       o.request_id = rid;
-      o.new_token_ids = new_ids;
-      o.new_logprobs = nlp;
+      o.new_token_ids = std::move(new_ids);
+      o.new_logprobs = std::move(nlp);
       o.finish_reason = fr;
       o.stop_reason = r->stop_reason;
       if (!r->events.empty()) {
-        o.events = r->events;
+        o.events = std::move(r->events);
         r->events.clear();
       }
       o.trace_headers = r->trace_headers;
-      o.prefill_stats = pstats;
+      o.prefill_stats = std::move(pstats);
       o.num_nans_in_logits = r->num_nans_in_logits;
       if (fr != v1::FR_NONE) o.spec_decode_metrics = r->spec_decode_metrics;
-      out_for(r->client_index).push_back(std::move(o));
+      auto& vec = out_for(r->client_index);
+      if (vec.empty()) vec.reserve(so.num_scheduled.size());
+      vec.push_back(std::move(o));
     }
   }
   if (!stopped_running.empty())
@@ -1025,48 +1094,92 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
   // ---- PhysScheduler: drafts (hold), rs.update with the tokens vLLM kept, deferred frees
   if (cfg_.grammar_hold) after_update_drafts(mo);
   if (so.has_plan) {
-    for (const auto& w : so.plan.work) {
-      if (w.kind != "decode") continue;
-      const std::pair<Rid, int64_t>* b = nullptr;
-      for (const auto& x : before)
-        if (x.first == w.rid) b = &x;
-      if (!b) continue;
-      ReqState st;
-      if (!rs_->get(w.rid, &st) || st.phase == Phase::FINISHED) continue;
-      auto run = rs_->running();
-      if (std::find(run.begin(), run.end(), w.rid) == run.end()) continue;
-      // req: the request object of `before` (still alive: deferred erase)
-      int64_t now_out = -1;
-      for (VReq* x : to_erase)
-        if (x->rid == w.rid) now_out = x->num_output_tokens();
-      if (now_out < 0) {
-        auto it = requests_.find(w.rid);
-        if (it == requests_.end()) continue;
-        now_out = it->second->num_output_tokens();
+    // Fast path: when all work is 1-to-1 with so.num_scheduled and nothing finished/preempted, zero hash maps & zero rs_->get()!
+    const bool all_decode_aligned = (so.plan.work.size() == so.num_scheduled.size()) && to_erase.empty();
+    res.accepted.reserve(so.plan.work.size());
+    if (all_decode_aligned) {
+      bool aligned_ok = true;
+      for (size_t i = 0; i < so.plan.work.size(); ++i) {
+        const auto& w = so.plan.work[i];
+        if (w.kind != "decode" || w.rid != so.num_scheduled[i].first || !sched_req[i]) {
+          aligned_ok = false;
+          res.accepted.clear();
+          break;
+        }
+        res.accepted.emplace_back(w.rid, (int32_t)(sched_req[i]->num_output_tokens() - before_cnt[i]));
       }
-      int64_t a = now_out - b->second;
-      bool f = false;
-      for (auto& acc : res.accepted)
-        if (acc.first == w.rid) { acc.second = (int32_t)a; f = true; }
-      if (!f) res.accepted.emplace_back(w.rid, (int32_t)a);
-    }
-    // the outputs' new full blocks go to rs before update() commits them (2a: vLLM's block_hashes)
-    for (const auto& kv : so.num_scheduled) {
-      VReq* r = nullptr;
-      for (VReq* x : to_erase)
-        if (x->rid == kv.first) r = x;
-      if (!r) {
-        auto it = requests_.find(kv.first);
-        if (it != requests_.end()) r = it->second.get();
-      }
-      if (r && r->block_hashes.size() > r->hashes_sent) {
-        std::vector<Hash> add(r->block_hashes.begin() + r->hashes_sent, r->block_hashes.end());
-        rs_->extend_block_hashes(r->rid, (int64_t)r->hashes_sent, add);
-        r->hashes_sent = r->block_hashes.size();
+      if (aligned_ok) {
+        for (size_t i = 0; i < so.num_scheduled.size(); ++i) {
+          VReq* r = sched_req[i];
+          if (r && r->block_hashes.size() > r->hashes_sent) {
+            std::vector<Hash> add(r->block_hashes.begin() + r->hashes_sent, r->block_hashes.end());
+            rs_->extend_block_hashes(r->rid, (int64_t)r->hashes_sent, add);
+            r->hashes_sent = r->block_hashes.size();
+          }
+        }
+        rs_->update(so.plan, res.accepted, mono_rs - cfg_.t0_mono);
+        res.called_rs_update = true;
       }
     }
-    rs_->update(so.plan, res.accepted, mono_rs - cfg_.t0_mono);
-    res.called_rs_update = true;
+    if (!res.called_rs_update) {
+      std::unordered_map<std::string_view, int64_t> before_map;
+      before_map.reserve(so.num_scheduled.size() * 2 + 8);
+      for (size_t i = 0; i < so.num_scheduled.size(); ++i) {
+        if (before_cnt[i] >= 0) before_map[std::string_view(so.num_scheduled[i].first)] = before_cnt[i];
+      }
+      const std::vector<Rid> run_vec = rs_->running();
+      std::unordered_set<std::string_view> run_set;
+      run_set.reserve(run_vec.size() * 2 + 8);
+      for (const auto& r_id : run_vec) run_set.emplace(std::string_view(r_id));
+      std::unordered_map<std::string_view, VReq*> erase_map;
+      if (!to_erase.empty()) {
+        erase_map.reserve(to_erase.size() * 2 + 8);
+        for (VReq* x : to_erase) erase_map[std::string_view(x->rid)] = x;
+      }
+      std::unordered_map<std::string_view, size_t> acc_idx;
+      acc_idx.reserve(so.plan.work.size() * 2 + 8);
+      for (const auto& w : so.plan.work) {
+        if (w.kind != "decode") continue;
+        auto bit = before_map.find(std::string_view(w.rid));
+        if (bit == before_map.end()) continue;
+        if (run_set.find(std::string_view(w.rid)) == run_set.end()) continue;
+        ReqState st;
+        if (!rs_->get(w.rid, &st) || st.phase == Phase::FINISHED) continue;
+        int64_t now_out = -1;
+        if (!erase_map.empty()) {
+          auto eit = erase_map.find(std::string_view(w.rid));
+          if (eit != erase_map.end()) now_out = eit->second->num_output_tokens();
+        }
+        if (now_out < 0) {
+          auto it = requests_.find(w.rid);
+          if (it == requests_.end()) continue;
+          now_out = it->second->num_output_tokens();
+        }
+        int64_t a = now_out - bit->second;
+        auto ait = acc_idx.find(std::string_view(w.rid));
+        if (ait != acc_idx.end()) {
+          res.accepted[ait->second].second = (int32_t)a;
+        } else {
+          const size_t pos = res.accepted.size();
+          res.accepted.emplace_back(w.rid, (int32_t)a);
+          acc_idx.emplace(std::string_view(res.accepted[pos].first), pos);
+        }
+      }
+      for (size_t i = 0; i < so.num_scheduled.size(); ++i) {
+        VReq* r = sched_req[i];
+        if (!r && !erase_map.empty()) {
+          auto eit = erase_map.find(std::string_view(so.num_scheduled[i].first));
+          if (eit != erase_map.end()) r = eit->second;
+        }
+        if (r && r->block_hashes.size() > r->hashes_sent) {
+          std::vector<Hash> add(r->block_hashes.begin() + r->hashes_sent, r->block_hashes.end());
+          rs_->extend_block_hashes(r->rid, (int64_t)r->hashes_sent, add);
+          r->hashes_sent = r->block_hashes.size();
+        }
+      }
+      rs_->update(so.plan, res.accepted, mono_rs - cfg_.t0_mono);
+      res.called_rs_update = true;
+    }
   }
   std::vector<Rid> df;
   df.swap(deferred_free_);
@@ -1122,27 +1235,33 @@ bool Lifecycle::reset_prefix_cache() { return kv_.reset_prefix_cache ? kv_.reset
 // ------------------------------------------------------------------ merge_results (adapter/phys_executor.py, no FORCE)
 void merge_results(const SchedOut& so, const std::vector<StepResult>& results, ModelOut* mo) {
   *mo = ModelOut();
-  std::map<Rid, const std::vector<int32_t>*> tokens;
-  std::map<Rid, const std::vector<std::vector<std::pair<int32_t, float>>>*> logp;
-  std::map<Rid, const std::vector<int32_t>*> drafts;
+  const size_t nreq = so.num_scheduled.size();
+  std::unordered_map<std::string_view, const std::vector<int32_t>*> tokens;
+  std::unordered_map<std::string_view, const std::vector<std::vector<std::pair<int32_t, float>>>*> logp;
+  std::unordered_map<std::string_view, const std::vector<int32_t>*> drafts;
+  tokens.reserve(nreq * 2 + 8);
+  drafts.reserve(nreq * 2 + 8);
   for (const auto& res : results) {
-    for (const auto& kv : res.tokens) tokens[kv.first] = &kv.second;
-    for (const auto& kv : res.logprobs) logp[kv.first] = &kv.second;
-    for (const auto& kv : res.drafts) drafts[kv.first] = &kv.second;
+    for (const auto& kv : res.tokens) tokens[std::string_view(kv.first)] = &kv.second;
+    for (const auto& kv : res.logprobs) logp[std::string_view(kv.first)] = &kv.second;
+    for (const auto& kv : res.drafts) drafts[std::string_view(kv.first)] = &kv.second;
   }
+  mo->req_ids.reserve(nreq);
+  mo->sampled.reserve(nreq);
   for (const auto& kv : so.num_scheduled) {
     mo->req_ids.push_back(kv.first);
-    auto it = tokens.find(kv.first);
+    auto it = tokens.find(std::string_view(kv.first));
     mo->sampled.push_back(it == tokens.end() ? std::vector<int32_t>() : *it->second);
   }
   if (!logp.empty()) {
     // _lp_rows: generated token j of a step <- the engine's row j (top-k (id, logprob)); sampled token first
-    std::map<Rid, std::vector<LpRow>> rows;
+    std::unordered_map<std::string_view, std::vector<LpRow>> rows;
+    rows.reserve(logp.size() * 2 + 8);
     int64_t width = 1;
     for (size_t q = 0; q < mo->req_ids.size(); ++q) {
-      auto lt = logp.find(mo->req_ids[q]);
+      auto lt = logp.find(std::string_view(mo->req_ids[q]));
       if (lt == logp.end()) continue;
-      std::vector<LpRow>& out = rows[mo->req_ids[q]];
+      std::vector<LpRow>& out = rows[std::string_view(mo->req_ids[q])];
       const auto& toks = mo->sampled[q];
       for (size_t j = 0; j < toks.size() && j < lt->second->size(); ++j) {
         const auto& lst = (*lt->second)[j];
@@ -1166,7 +1285,7 @@ void merge_results(const SchedOut& so, const std::vector<StepResult>& results, M
     int64_t n = 0;
     for (size_t q = 0; q < mo->req_ids.size(); ++q) {
       mo->lp_cu.push_back(n);
-      auto rt = rows.find(mo->req_ids[q]);
+      auto rt = rows.find(std::string_view(mo->req_ids[q]));
       const auto& toks = mo->sampled[q];
       for (size_t j = 0; j < toks.size(); ++j) {
         if (rt != rows.end() && j < rt->second.size()) mo->lp_rows.push_back(rt->second[j]);
@@ -1177,8 +1296,9 @@ void merge_results(const SchedOut& so, const std::vector<StepResult>& results, M
   }
   if (!drafts.empty()) {
     mo->has_drafts = true;
+    mo->drafts.reserve(nreq);
     for (const auto& rid : mo->req_ids) {
-      auto it = drafts.find(rid);
+      auto it = drafts.find(std::string_view(rid));
       if (it != drafts.end()) mo->drafts.emplace_back(rid, *it->second);
     }
   }

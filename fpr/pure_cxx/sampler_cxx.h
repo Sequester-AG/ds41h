@@ -149,6 +149,28 @@ void sampler_draft3_local_bf16(
     int vocab_start,
     cudaStream_t stream);
 
+// Single-pass vectorized draft3_local with in-register Murmur3 Gumbel noise (eliminates 232 MB noise buffer!).
+void sampler_draft3_local_fused_bf16(
+    float* d_out,               // [rows, 8] fp32
+    const void* base_bf16,      // [rows, local_vocab] bf16
+    int64_t base_stride,
+    const void* bias_bf16,      // [rows, local_vocab] bf16
+    int64_t bias_stride,
+    void* cache_bf16,           // [max_reqs, n_spec, local_vocab] bf16
+    int64_t cache_stride_0,
+    int64_t cache_stride_1,
+    int col,
+    const int32_t* idx,         // [rows] strided int32
+    int64_t idx_stride,
+    const int64_t* sample_pos,  // [rows] strided int64 (pos - 1 used for draft noise)
+    int64_t pos_stride,
+    const int64_t* seeds,       // [max_reqs] int64
+    const float* temp,          // [max_reqs] fp32
+    int rows,
+    int local_vocab,
+    int vocab_start,
+    cudaStream_t stream);
+
 void sampler_draft_combine_bf16(
     const float* gathered,      // [TP, rows, 8] fp32
     int rows,

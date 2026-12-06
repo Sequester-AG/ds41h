@@ -46,7 +46,9 @@ echo "[pure-cxx] Launching 100% Zero-Python stack -> $LOG_FILE"
 export LD_LIBRARY_PATH="$DIST/lib:$CU/lib:$WEBP_LIB:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 export FE_WEBP_LIB_DIR="$WEBP_LIB"
 export DS41H_RUN="$RUN_DIR"
-export FPR_SPEC_K=0
+export FPR_SPEC_K=${FPR_SPEC_K:-7}
+export ENG_C1_PDL=${ENG_C1_PDL:-1}
+export MALLOC_MMAP_THRESHOLD_=67108864
 export AUTH_CONFIG="$AUTH_CONFIG"
 
 nohup "$DIST/bin/fpr_launch" \

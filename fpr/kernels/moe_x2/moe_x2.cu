@@ -2227,12 +2227,107 @@ static int x2_c_run_w4a8(const void* vp) {
     return FPR_E_CUDA;
   }
 }
+static int x2_c_quant_tok(const void* vp) {
+  if (!(X2_W8 && !X2_ASC)) return FPR_E_SHAPE;
+  const auto* p = static_cast<const FprMoeX2QuantTokArgs*>(vp);
+  if (!p || p->T <= 0 || !p->x || !p->img) return FPR_E_ARG;
+  const int64_t qoff = ((p->img_bytes / 2) + 127) & ~127LL;
+  const int64_t soff = qoff + (((p->T * D) + 127) & ~127LL);
+  if (soff + p->T * (int64_t)sizeof(float) > p->img_bytes) return FPR_E_SHAPE;
+  char* qtok = static_cast<char*>(p->img) + qoff;
+  float* stok = reinterpret_cast<float*>(static_cast<char*>(p->img) + soff);
+  k_quant_tok<<<(int)p->T, 160, 0, static_cast<cudaStream_t>(p->call.stream)>>>(
+      static_cast<const __nv_bfloat16*>(p->x), qtok, stok);
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+static int x2_c_gather_q8(const void* vp) {
+  if (!(X2_W8 && !X2_ASC)) return FPR_E_SHAPE;
+  const auto* p = static_cast<const FprMoeX2GatherQ8Args*>(vp);
+  if (!p || p->call.device < 0 || p->call.device >= 64 || p->T <= 0 || !p->img) return FPR_E_ARG;
+  const int dev = p->call.device;
+  int sms = x2_sms_dev[dev];
+  if (sms <= 0) {
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    x2_sms_dev[dev] = sms;
+  }
+  const int64_t qoff = ((p->img_bytes / 2) + 127) & ~127LL;
+  const int64_t soff = qoff + (((p->T * D) + 127) & ~127LL);
+  if (soff + p->T * (int64_t)sizeof(float) > p->img_bytes) return FPR_E_SHAPE;
+  char* qtok = static_cast<char*>(p->img) + qoff;
+  float* stok = reinterpret_cast<float*>(static_cast<char*>(p->img) + soff);
+  const int gr = p->grid > 0 ? p->grid : 4 * sms;
+  k_gather_q8<<<gr, 256, 0, static_cast<cudaStream_t>(p->call.stream)>>>(
+      qtok, stok, const_cast<EC*>(static_cast<const EC*>(p->ecs)),
+      const_cast<int*>(p->counts), static_cast<char*>(p->img));
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+static int x2_c_gemm12_w4a8(const void* vp) {
+  if (!(X2_W8 && !X2_ASC && X2_W8G2)) return FPR_E_SHAPE;
+  const auto* p = static_cast<const FprMoeX2RunArgs*>(vp);
+  if (!p || p->call.device < 0 || p->call.device >= 64 || p->T <= 0 || !p->ctr) return FPR_E_ARG;
+  const int dev = p->call.device;
+  int sms = x2_sms_dev[dev];
+  if (sms <= 0) {
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    x2_sms_dev[dev] = sms;
+  }
+  cudaStream_t stream = static_cast<cudaStream_t>(p->call.stream);
+  const int64_t hnsl = p->himg_bytes / 1152;
+  if (hnsl <= 0 || hnsl * 576 + hnsl * 80 > p->himg_bytes) return FPR_E_SHAPE;
+  try {
+    float* hsc = reinterpret_cast<float*>(static_cast<char*>(p->himg) + hnsl * 576);
+    {
+      using C = Cfg<1>;
+      Args<1> a{};
+      a.ecs = static_cast<const EC*>(p->ecs), a.counts = p->counts, a.bimg = static_cast<const char*>(p->img);
+      a.himg = static_cast<char*>(p->himg), a.ctr = p->ctr;
+      a.asc = nullptr, a.h8 = static_cast<char*>(p->himg), a.hsc = hsc, a.prof = nullptr;
+      a.km[0] = 4u, a.km[1] = 1u << 30, a.km[2] = 1u << 23, a.km[3] = 0u, a.km[4] = 1u << 24, a.km[5] = 1u << 16, a.km[6] = 1u << 8;
+      const uint64_t rows = (uint64_t)p->E * 1152;
+      a.tmw = tmap2d(p->w13, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 128, C::BR, CU_TENSOR_MAP_SWIZZLE_128B, MX_L2P_W1);
+      a.tmw64 = tmap2d(p->w13, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 64, C::BR, CU_TENSOR_MAP_SWIZZLE_64B, MX_L2P_W1);
+      a.tms = tmap2d(p->s13, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, C::BR, CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_S);
+      k_mx<1><<<sms, 32 * C::NCW + C::PTH, Lay<1>::SMEM, stream>>>(a);
+    }
+    {
+      using C = Cfg<2>;
+      Args<2> a{};
+      a.w = p->w2, a.s = p->s2, a.ecs = static_cast<const EC*>(p->ecs), a.counts = p->counts;
+      a.bimg = static_cast<const char*>(p->himg), a.yout = static_cast<__nv_bfloat16*>(p->yout), a.ctr = p->ctr + 1;
+      a.h8 = static_cast<char*>(p->himg), a.hsc = hsc;
+      a.km[0] = 4u, a.km[1] = 1u << 30, a.km[2] = 1u << 23, a.km[3] = 0u, a.km[4] = 1u << 24, a.km[5] = 1u << 16, a.km[6] = 1u << 8;
+      a.tmw = tmap2d(p->w2, CU_TENSOR_MAP_DATA_TYPE_UINT16, 2, IR / 4, (uint64_t)p->E * D, 48, C::BR,
+                     CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_W2);
+      if (MX_PDL) {
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3((unsigned)sms);
+        cfg.blockDim = dim3(32 * C::NCW + C::PTH);
+        cfg.dynamicSmemBytes = Lay<2>::SMEM;
+        cfg.stream = stream;
+        cudaLaunchAttribute at_[1];
+        at_[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at_[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = at_;
+        cfg.numAttrs = 1;
+        if (cudaLaunchKernelEx(&cfg, k_mx<2>, a) != cudaSuccess) return FPR_E_CUDA;
+      } else {
+        k_mx<2><<<sms, 32 * C::NCW + C::PTH, Lay<2>::SMEM, stream>>>(a);
+      }
+    }
+    return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+  } catch (...) {
+    return FPR_E_CUDA;
+  }
+}
 extern "C" {
 static const FprFnEntry k_moe_x2_fns[] = {
     {"moe_x2.init", x2_c_init, nullptr, (int64_t)sizeof(FprMoeX2InitArgs)},
     {"moe_x2.run_w4a8", x2_c_run_w4a8, nullptr, (int64_t)sizeof(FprMoeX2RunArgs)},
+    {"moe_x2.quant_tok", x2_c_quant_tok, nullptr, (int64_t)sizeof(FprMoeX2QuantTokArgs)},
+    {"moe_x2.gather_q8", x2_c_gather_q8, nullptr, (int64_t)sizeof(FprMoeX2GatherQ8Args)},
+    {"moe_x2.gemm12_w4a8", x2_c_gemm12_w4a8, nullptr, (int64_t)sizeof(FprMoeX2RunArgs)},
 };
-static const FprExtTable k_moe_x2_table = {FPR_CABI_VERSION, "moe_x2", "", 2, k_moe_x2_fns};
+static const FprExtTable k_moe_x2_table = {FPR_CABI_VERSION, "moe_x2", "", 5, k_moe_x2_fns};
 __attribute__((visibility("default"))) const FprExtTable* fpr_moe_x2_table(void) { return &k_moe_x2_table; }
 }
 

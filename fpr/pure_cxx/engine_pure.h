@@ -29,7 +29,7 @@ struct EnginePureConfig {
     std::string engram_shm_prefix = "/ds41h_engram_";
     int32_t world_size = 4;
     int32_t max_seqs = 256;
-    int32_t max_rows_per_rank = 4096;
+    int32_t max_rows_per_rank = 8704;
     int32_t spec_k = 0;               // 0 = direct decode (1 tok/step), 3 = DSpark speculative
     int64_t max_model_len = 655360;
     int64_t num_kv_pages_per_rank = 0; // 0 = auto-size from free VRAM

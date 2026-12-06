@@ -2235,6 +2235,19 @@ static int c_frow(const void* a) { return frow_core((const FprMhcfFrowArgs*)a); 
 static int c_fmix(const void* a) { return fmix_core((const FprMhcfFmixArgs*)a); }
 static int c_fb_out(const void* a) { return fb_out_core((const FprMhcfFbOutArgs*)a); }
 static int c_frow_rs(const void* a) { return frow_rs_core((const FprMhcfFrowRsArgs*)a); }
+static int c_frow_rsl(const void* a) {
+  const auto* p = (const FprMhcfFrowRslArgs*)a;
+  using namespace mhcf;
+  if (!smem_attr_c(k_frow_rsl, FR_SMEM, 9)) return FPR_E_CUDA;
+  pdl2::launch(k_frow_rsl, dim3(p->R), dim3(256), FR_SMEM, p->c.stream,
+               (const __nv_bfloat16*)p->Y, (const int*)p->slotmap,
+               (const __nv_bfloat16*)p->sh, (__nv_bfloat16*)p->lbuf,
+               (const unsigned*)p->tick, (const unsigned char*)p->gr, (int)p->c.rank,
+               (const __nv_bfloat16*)p->rs, p->post, p->comb, p->lag, p->normw,
+               p->R, p->norm_eps, (__nv_bfloat16*)p->xn, (__nv_bfloat16*)p->out,
+               (int*)p->ptok_o);
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
 static int c_fb_mix(const void* a) { return fb_mix_core((const FprMhcfFbMixArgs*)a); }
 static const FprFnEntry k_mhcf_fns[] = {
     {"mhcf.init", c_init, nullptr, (int64_t)sizeof(FprMhcfInitArgs)},
@@ -2244,8 +2257,9 @@ static const FprFnEntry k_mhcf_fns[] = {
     {"mhcf.fb_out", c_fb_out, nullptr, (int64_t)sizeof(FprMhcfFbOutArgs)},
     {"mhcf.fb_mix", c_fb_mix, nullptr, (int64_t)sizeof(FprMhcfFbMixArgs)},
     {"mhcf.frow_rs", c_frow_rs, nullptr, (int64_t)sizeof(FprMhcfFrowRsArgs)},
+    {"mhcf.frow_rsl", c_frow_rsl, nullptr, (int64_t)sizeof(FprMhcfFrowRslArgs)},
 };
-static const FprExtTable k_mhcf_table = {FPR_CABI_VERSION, "mhcf", "", 7, k_mhcf_fns};
+static const FprExtTable k_mhcf_table = {FPR_CABI_VERSION, "mhcf", "", 8, k_mhcf_fns};
 __attribute__((visibility("default"))) const FprExtTable* fpr_mhcf_table(void) { return &k_mhcf_table; }
 }
 
