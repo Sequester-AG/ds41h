@@ -142,7 +142,8 @@ cudaError_t launch_router_top6(cudaStream_t stream,
                                const float* bias_f32,
                                uint8_t* route_rows_u8,
                                int32_t T, float route_scale,
-                               const int32_t* ptok_in = nullptr);
+                               const int32_t* ptok_in = nullptr,
+                               const uint8_t* valid_mask = nullptr);
 
 // Initialize layer-0 mHC per-row buffers: post=[1,0,0,0], comb=I_4, pre=[0.25,0.25,0.25,0.25] (or uniform).
 cudaError_t launch_mhc_init_mix(cudaStream_t stream,
@@ -160,5 +161,84 @@ cudaError_t launch_argmax_val_f32(cudaStream_t stream,
                                   int32_t* out_ids,
                                   float* out_vals,
                                   int32_t T, int32_t V_shard, int32_t vocab_offset);
+
+// Build plain RoPE cos_sin table [max_pos, 64] (theta=10000, dim=64) for ratio-0 layers (L0, L1).
+cudaError_t launch_build_cos_sin_c0(cudaStream_t stream,
+                                    float* cos_sin_f32,
+                                    int32_t max_pos);
+
+// Pure CUDA port of vLLM fused_save_compress_norm (CR1 and CR2 with ring buffer).
+// kv_score_f32: [T, 512 * ratio] fp32; state_ring_f32: [slots, state_block, 1024] fp32 (CR2 only);
+// state_slots: [T] int64 (ring_slot * state_block + pos % state_block for CR2, or main_slot for CR1; -1 = skip);
+// qsl: [num_reqs + 1] int32; tok_to_req: [T] int32; comp_norm_bf16: [512] bf16; latent_bf16: [T, 512] bf16 out.
+cudaError_t launch_compress_norm(cudaStream_t stream,
+                                 const float* kv_score_f32,
+                                 const int64_t* positions,
+                                 float* state_ring_f32,
+                                 const int64_t* state_slots,
+                                 const int32_t* qsl,
+                                 const int32_t* tok_to_req,
+                                 const void* comp_norm_bf16,
+                                 void* latent_bf16,
+                                 int32_t num_tokens,
+                                 int32_t num_reqs,
+                                 int32_t state_block,
+                                 int32_t compress_ratio,
+                                 float eps);
+
+// Pure CUDA port of vLLM _rope_quant_insert_kernel (584-B V4 paged compressed KV record):
+// 448 FP8 E4M3 NoPE + 64 BF16 GPT-J RoPE at (pos / ratio) * ratio + 7 UE8M0 scales + 1 zero pad.
+cudaError_t launch_rope_quant_insert_v4(cudaStream_t stream,
+                                        const void* latent_bf16,
+                                        const int64_t* positions,
+                                        const float* cos_sin_f32,
+                                        uint8_t* kv_cache_u8,
+                                        const int64_t* cache_slots,
+                                        int32_t num_tokens,
+                                        int64_t cache_stride_bytes,
+                                        int32_t cache_block,
+                                        int32_t compress_ratio);
+
+// Pure CUDA port of vLLM _indexer_k_norm_rope_quant_store_kernel (132-B FP8 index key):
+// RMSNorm(128) -> bf16 -> GPT-J RoPE on [64..127] at (pos / ratio) * ratio -> bf16 -> per-token FP8 + FP32 scale.
+cudaError_t launch_indexer_k_norm_rope_store(cudaStream_t stream,
+                                             const void* k_pre_bf16,
+                                             const int64_t* positions,
+                                             const float* cos_sin_f32,
+                                             const void* k_norm_bf16,
+                                             uint8_t* k_cache_u8,
+                                             const int64_t* cache_slots,
+                                             int32_t num_tokens,
+                                             int64_t cache_stride_bytes,
+                                             int32_t cache_block,
+                                             int32_t compress_ratio,
+                                             float eps);
+
+// Pure CUDA port of vLLM FusedIndexerQRopeQuantTritonKernel (32 heads x 128 dims):
+// GPT-J RoPE on [64..127] -> bf16 -> per-head power-of-2 FP8 scale -> FP8 Q + folded FP32 weights_out.
+cudaError_t launch_indexer_q_rope_quant(cudaStream_t stream,
+                                        const int64_t* positions,
+                                        const void* q_bf16,
+                                        const float* cos_sin_f32,
+                                        const void* weights_bf16,
+                                        void* q_fp8,
+                                        float* weights_out_f32,
+                                        int32_t num_tokens,
+                                        float softmax_scale,
+                                        float head_scale);
+
+// Convert request-local compressed indices [R, topk] (or dense 0..comp_len-1 if local_topk==nullptr)
+// into global FlashMLA slot indices via block_table[seq_of_row[r], idx / rpp] * rpp + (idx % rpp).
+cudaError_t launch_local_to_global_topk(cudaStream_t stream,
+                                        const int32_t* local_topk,
+                                        const int32_t* block_table,
+                                        int32_t ld_bt,
+                                        const int32_t* seq_of_row,
+                                        const int32_t* comp_len,
+                                        int32_t* global_out,
+                                        int32_t* topk_len_out,
+                                        int32_t R,
+                                        int32_t topk,
+                                        int32_t rpp);
 
 }  // namespace fpr::pure

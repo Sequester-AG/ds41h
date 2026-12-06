@@ -155,8 +155,12 @@ int main(int argc, char** argv) {
         else if (a == "--self-check") { ecfg.dry_run_cpu = true; self_check = true; }
         else if (a == "--model" && i + 1 < argc) ecfg.model_dir = argv[++i];
         else if (a == "--wcache" && i + 1 < argc) ecfg.wcache_dir = argv[++i];
-        else if (a == "--kernel-dir" && i + 1 < argc) ecfg.kernel_dir = argv[++i];
+        else if ((a == "--kernel-dir" || a == "--kernels") && i + 1 < argc) ecfg.kernel_dir = argv[++i];
         else if (a == "--dg-cache" && i + 1 < argc) ecfg.dg_cache_dir = argv[++i];
+        else if (a == "--help" || a == "-h") {
+            std::fprintf(stderr, "Usage: fpr_core_cxx --model DIR --wcache DIR --kernel-dir DIR [--dg-cache DIR] [--dry-run-cpu] [--self-check]\n");
+            return 0;
+        }
         else if (a == "--token-map" && i + 1 < argc) ecfg.engram_token_map = argv[++i];
         else if (a == "--max-model-len" && i + 1 < argc) ecfg.max_model_len = std::atoll(argv[++i]);
         else if (a == "--max-seqs" && i + 1 < argc) ecfg.max_seqs = std::atoi(argv[++i]);
@@ -194,9 +198,11 @@ int main(int argc, char** argv) {
     geom.spec_k = ecfg.spec_k;
     geom.draft_window_tokens = ecfg.spec_k;
     geom.max_seqs = ecfg.max_seqs;
-    geom.kv_bytes_per_rank = engine->kv_pages_per_rank() * 64LL * 584LL * 4LL;
-    geom.window_pool_bytes = engine->win_pages_per_rank() * 64LL * 584LL * 2LL;
     geom.state_pool_slots = ecfg.max_seqs;
+    geom.window_pool_bytes = engine->win_pages_per_rank() * 817344LL;
+    geom.kv_bytes_per_rank = engine->kv_pages_per_rank() * 116928LL +
+                             geom.window_pool_bytes +
+                             geom.state_pool_slots * 98304LL;
     const fpr::KVGeometry kvg = fpr::kv_geometry(geom);
     const int64_t num_gpu_blocks = kvg.paged.num_pages;
     const int32_t vocab = engine->vocab_size();

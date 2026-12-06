@@ -588,10 +588,19 @@ __global__ void k_router_top6_pure(const float* __restrict__ logits,
                                    const float* __restrict__ bias,
                                    uint8_t* __restrict__ row,
                                    int32_t T, float route_scale,
-                                   const int32_t* __restrict__ ptok_in) {
+                                   const int32_t* __restrict__ ptok_in,
+                                   const uint8_t* __restrict__ valid_mask) {
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (warp >= T) return;
+    if (valid_mask && !valid_mask[warp]) {
+        // Exact match to moe_raw.cu:1560: padding row = ids -1, weights 0, prescale 0, pad 0
+        if (lane < 16) {
+            reinterpret_cast<uint32_t*>(row + static_cast<size_t>(warp) * 64)[lane] =
+                (lane < 6) ? 0xFFFFFFFFu : 0u;
+        }
+        return;
+    }
 
     constexpr int NEXP = 384;
     float sc[12], sel[12];
@@ -728,12 +737,13 @@ cudaError_t launch_router_top6(cudaStream_t stream,
                                const float* bias_f32,
                                uint8_t* route_rows_u8,
                                int32_t T, float route_scale,
-                               const int32_t* ptok_in) {
+                               const int32_t* ptok_in,
+                               const uint8_t* valid_mask) {
     if (T <= 0) return cudaSuccess;
     const int warps_per_blk = 8;
     const int grid = (T + warps_per_blk - 1) / warps_per_blk;
     k_router_top6_pure<<<grid, warps_per_blk * 32, 0, stream>>>(
-        logits_f32, bias_f32, route_rows_u8, T, route_scale, ptok_in);
+        logits_f32, bias_f32, route_rows_u8, T, route_scale, ptok_in, valid_mask);
     return cudaGetLastError();
 }
 
@@ -780,6 +790,494 @@ cudaError_t launch_argmax_val_f32(cudaStream_t stream,
                                   int32_t T, int32_t V_shard, int32_t vocab_offset) {
     if (T <= 0 || V_shard <= 0) return cudaSuccess;
     k_argmax_val_f32<<<T, 256, 0, stream>>>(logits_f32, out_ids, out_vals, T, V_shard, vocab_offset);
+    return cudaGetLastError();
+}
+
+namespace {
+
+// 1. Plain RoPE cos_sin table [max_pos, 64] (theta=10000, dim=64) for ratio-0 layers (L0, L1)
+__global__ void k_build_cos_sin_c0(float* __restrict__ out, int32_t max_pos) {
+    const int pos = blockIdx.x * blockDim.y + threadIdx.y;
+    const int j = threadIdx.x;  // 0..31
+    if (pos >= max_pos || j >= 32) return;
+    const float inv_freq = 1.0f / powf(10000.0f, static_cast<float>(2 * j) / 64.0f);
+    const float angle = static_cast<float>(pos) * inv_freq;
+    float s = 0.0f, c = 0.0f;
+    sincosf(angle, &s, &c);
+    float* row = out + static_cast<int64_t>(pos) * 64;
+    row[j] = c;
+    row[32 + j] = s;
+}
+
+// Helper: 512-thread CTA RMSNorm + bf16 store (exact match to _store_latent)
+__device__ __forceinline__ void d_store_latent_512(
+    float val, int32_t t,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ latent,
+    float eps) {
+    // 512 threads: 16 warps, 1 dim per thread
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    float sq = val * val;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
+    __shared__ float sm[16];
+    if (lane == 0) sm[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 16) ? sm[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) sm[0] = rsqrtf(s * (1.0f / 512.0f) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = sm[0];
+    const float w = __bfloat162float(norm_weight[d]);
+    latent[static_cast<int64_t>(t) * 512 + d] = __float2bfloat16(val * inv_rms * w);
+}
+
+// 2. Exact CUDA port of vLLM _fused_save_compress_norm_kernel (512 threads/CTA)
+__global__ void k_compress_norm_512(
+    const float* __restrict__ raw,
+    const int64_t* __restrict__ positions,
+    float* __restrict__ state,
+    const int64_t* __restrict__ state_slots,
+    const int32_t* __restrict__ qsl,
+    const int32_t* __restrict__ req_ids,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ latent,
+    int32_t num_tokens,
+    int32_t num_reqs,
+    int32_t state_block,
+    int32_t compress_ratio,
+    float eps) {
+    const int pid = blockIdx.x;
+    const int d = threadIdx.x;  // 0..511
+    const int64_t raw_stride = 512 * compress_ratio;
+    const int64_t state_row_stride = 1024;
+    const int64_t state_stride = static_cast<int64_t>(state_block) * state_row_stride;
+
+    if (compress_ratio == 2 && pid < num_reqs) {
+        const int32_t start = qsl[pid];
+        const int32_t end = qsl[pid + 1];
+        if (start >= end) return;
+        const int64_t sslot = state_slots[start];
+        if (sslot < 0) return;
+        const int64_t pos = positions[start];
+        if (((pos + 1) & 1LL) == 0) {
+            const float* ring = state + (sslot / state_block) * state_stride;
+            const int64_t prev_off = ((pos - 1) % state_block + state_block) % state_block;
+            const float* prev = ring + prev_off * state_row_stride;
+            const float* curr = raw + static_cast<int64_t>(start) * raw_stride;
+            const float kv_prev = prev[d];
+            const float sc_prev = prev[512 + d];
+            const float kv_curr = curr[d];
+            const float sc_curr = curr[512 + d];
+            // Ensure all lanes finish reading ring before tail store overwrites ring!
+            __syncthreads();
+            const float peak = fmaxf(sc_prev, sc_curr);
+            const float wp = expf(sc_prev - peak);
+            const float wc = expf(sc_curr - peak);
+            const float pooled = (kv_prev * wp + kv_curr * wc) / (wp + wc);
+            d_store_latent_512(pooled, start, norm_weight, latent, eps);
+        } else {
+            __syncthreads();
+        }
+        const int32_t n_rows = min(end - start, state_block);
+        for (int32_t k = 0; k < n_rows; ++k) {
+            const int32_t tok = end - n_rows + k;
+            const int64_t sl = state_slots[tok];
+            if (sl >= 0) {
+                float* dst = state + (sl / state_block) * state_stride + (sl % state_block) * state_row_stride;
+                const float* src = raw + static_cast<int64_t>(tok) * raw_stride;
+                dst[d] = src[d];
+                dst[512 + d] = src[512 + d];
+            }
+        }
+        return;
+    }
+
+    int32_t t = (pid - num_reqs) * compress_ratio;
+    if (compress_ratio == 2) {
+        if (t >= num_tokens) return;
+        t += static_cast<int32_t>((positions[t] + 1) & 1LL);
+    }
+    if (t >= num_tokens) return;
+    const int64_t sslot = state_slots[t];
+    if (sslot < 0) return;
+
+    float pooled = 0.0f;
+    if (compress_ratio == 1) {
+        pooled = raw[static_cast<int64_t>(t) * raw_stride + d];
+    } else {
+        const int32_t rid = req_ids[t];
+        if (t == qsl[rid]) return;
+        const float* prev = raw + static_cast<int64_t>(t - 1) * raw_stride;
+        const float* curr = raw + static_cast<int64_t>(t) * raw_stride;
+        const float kv_prev = prev[d];
+        const float sc_prev = prev[512 + d];
+        const float kv_curr = curr[d];
+        const float sc_curr = curr[512 + d];
+        const float peak = fmaxf(sc_prev, sc_curr);
+        const float wp = expf(sc_prev - peak);
+        const float wc = expf(sc_curr - peak);
+        pooled = (kv_prev * wp + kv_curr * wc) / (wp + wc);
+    }
+    d_store_latent_512(pooled, t, norm_weight, latent, eps);
+}
+
+// 3. Exact CUDA port of vLLM _rope_quant_insert_kernel (584-B V4 paged record, 512 threads/CTA)
+__global__ void k_rope_quant_insert_v4_512(
+    const __nv_bfloat16* __restrict__ latent,
+    const int64_t* __restrict__ positions,
+    const float* __restrict__ cos_sin,
+    uint8_t* __restrict__ cache,
+    const int64_t* __restrict__ cache_slots,
+    int32_t num_tokens,
+    int64_t cache_stride_bytes,
+    int32_t cache_block,
+    int32_t compress_ratio) {
+    const int t = blockIdx.x;
+    if (t >= num_tokens) return;
+    const int64_t slot = cache_slots[t];
+    if (slot < 0) return;
+    const int64_t pos = positions[t];
+    if (((pos + 1) % compress_ratio) != 0) return;
+
+    const int d = threadIdx.x;  // 0..511
+    const float val = __bfloat162float(latent[static_cast<int64_t>(t) * 512 + d]);
+
+    uint8_t* page = cache + (slot / cache_block) * cache_stride_bytes;
+    const int64_t tok_in_blk = slot % cache_block;
+    uint8_t* values = page + tok_in_blk * 576;
+    uint8_t* scales = page + static_cast<int64_t>(cache_block) * 576 + tok_in_blk * 8;
+
+    // 8 groups of 64 dims -> 2 warps per group; compute amax per 64-elem group via shared mem
+    const int grp = d >> 6;        // 0..7
+    const int in_grp = d & 63;     // 0..63
+    const int lane = d & 31;
+    const int half = in_grp >> 5;  // 0 or 1
+    float a = fabsf(val);
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+    __shared__ float grp_max[8][2];
+    if (lane == 0) grp_max[grp][half] = a;
+    __syncthreads();
+
+    if (d < 448) {
+        const float amax = fmaxf(fmaxf(grp_max[grp][0], grp_max[grp][1]), 1e-4f);
+        const float exponent = ceilf(log2f(amax * (1.0f / 448.0f)));
+        const float scaled = val * exp2f(-exponent);
+        const __nv_fp8_e4m3 qv(fminf(fmaxf(scaled, -448.0f), 448.0f));
+        values[d] = *reinterpret_cast<const uint8_t*>(&qv);
+        if (in_grp == 0) {
+            const float enc = fminf(fmaxf(exponent + 127.0f, 0.0f), 255.0f);
+            scales[grp] = static_cast<uint8_t>(enc);
+        }
+    } else {
+        if (d == 448) scales[7] = 0;
+        // GPT-J interleaved RoPE on dims [448..511] (32 pairs) at compressed pos (pos / ratio) * ratio
+        const int r = d - 448;      // 0..63
+        const int pair = r >> 1;    // 0..31
+        const int is_odd = r & 1;
+        const int64_t cpos = (pos / compress_ratio) * compress_ratio;
+        const float* cs = cos_sin + cpos * 64;
+        const float c = cs[pair];
+        const float s = cs[32 + pair];
+        const float v_even = __bfloat162float(latent[static_cast<int64_t>(t) * 512 + 448 + pair * 2]);
+        const float v_odd = __bfloat162float(latent[static_cast<int64_t>(t) * 512 + 448 + pair * 2 + 1]);
+        const float rot = is_odd ? (v_odd * c + v_even * s) : (v_even * c - v_odd * s);
+        __nv_bfloat16* rope_dst = reinterpret_cast<__nv_bfloat16*>(values + 448);
+        rope_dst[r] = __float2bfloat16(rot);
+    }
+}
+
+// 4. Exact CUDA port of vLLM _indexer_k_norm_rope_quant_store_kernel (128 threads/CTA, 132-B FP8 record)
+__global__ void k_indexer_k_norm_rope_store_128(
+    const __nv_bfloat16* __restrict__ k_pre,
+    const int64_t* __restrict__ positions,
+    const float* __restrict__ cos_sin,
+    const __nv_bfloat16* __restrict__ k_norm,
+    uint8_t* __restrict__ k_cache,
+    const int64_t* __restrict__ cache_slots,
+    int32_t num_tokens,
+    int64_t cache_stride_bytes,
+    int32_t cache_block,
+    int32_t compress_ratio,
+    float eps) {
+    const int t = blockIdx.x;
+    if (t >= num_tokens) return;
+    const int64_t slot = cache_slots[t];
+    if (slot < 0) return;
+    const int64_t pos = positions[t];
+    if (((pos + 1) % compress_ratio) != 0) return;
+
+    const int d = threadIdx.x;  // 0..127
+    const int lane = d & 31;
+    const int warp = d >> 5;
+
+    // RMSNorm(128) with bf16 roundtrip
+    float k = __bfloat162float(k_pre[static_cast<int64_t>(t) * 128 + d]);
+    float sq = k * k;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
+    __shared__ float sm[4];
+    if (lane == 0) sm[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 4) ? sm[lane] : 0.0f;
+        for (int off = 2; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) sm[0] = rsqrtf(s * (1.0f / 128.0f) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = sm[0];
+    const float w = __bfloat162float(k_norm[d]);
+    __shared__ float kn[128];
+    kn[d] = __bfloat162float(__float2bfloat16(k * inv_rms * w));
+    __syncthreads();
+
+    // GPT-J RoPE on dims [64..127] at (pos / ratio) * ratio, bf16 roundtrip
+    float rot = kn[d];
+    if (d >= 64) {
+        const int r = d - 64;
+        const int pair = r >> 1;
+        const int is_odd = r & 1;
+        const int64_t cpos = (pos / compress_ratio) * compress_ratio;
+        const float* cs = cos_sin + cpos * 64;
+        const float c = cs[pair];
+        const float s = cs[32 + pair];
+        const float ve = kn[64 + pair * 2];
+        const float vo = kn[64 + pair * 2 + 1];
+        rot = is_odd ? (vo * c + ve * s) : (ve * c - vo * s);
+    }
+    rot = __bfloat162float(__float2bfloat16(rot));
+
+    // Per-token FP8 (single 128-wide block) + one FP32 scale
+    float a = fabsf(rot);
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    if (lane == 0) sm[warp] = a;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 4) ? sm[lane] : 0.0f;
+        for (int off = 2; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+        if (lane == 0) sm[0] = fmaxf(m, 1e-4f);
+    }
+    __syncthreads();
+
+    const float amax = sm[0];
+    const float exponent = ceilf(log2f(amax * (1.0f / 448.0f)));
+    const float inv_scale = exp2f(-exponent);
+    const __nv_fp8_e4m3 qv(fminf(fmaxf(rot * inv_scale, -448.0f), 448.0f));
+
+    uint8_t* page = k_cache + (slot / cache_block) * cache_stride_bytes;
+    const int64_t tok_in_blk = slot % cache_block;
+    uint8_t* val_ptr = page + tok_in_blk * 128;
+    float* scale_ptr = reinterpret_cast<float*>(page + static_cast<int64_t>(cache_block) * 128 + tok_in_blk * 4);
+    val_ptr[d] = *reinterpret_cast<const uint8_t*>(&qv);
+    if (d == 0) *scale_ptr = exp2f(exponent);
+}
+
+// 5. Exact CUDA port of vLLM FusedIndexerQRopeQuantTritonKernel (grid=(T, 32), block=128)
+__global__ void k_indexer_q_rope_quant_128(
+    const int64_t* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ q_in,
+    const float* __restrict__ cos_sin,
+    const __nv_bfloat16* __restrict__ weights_in,
+    __nv_fp8_e4m3* __restrict__ q_fp8,
+    float* __restrict__ weights_out,
+    int32_t num_tokens,
+    float softmax_scale,
+    float head_scale) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;  // 0..31
+    if (t >= num_tokens) return;
+    const int d = threadIdx.x;  // 0..127
+    const int lane = d & 31;
+    const int warp = d >> 5;
+
+    const int64_t base = (static_cast<int64_t>(t) * 32 + h) * 128;
+    float v = __bfloat162float(q_in[base + d]);
+    if (d >= 64) {
+        const int r = d - 64;
+        const int pair = r >> 1;
+        const int is_odd = r & 1;
+        const int64_t pos = positions[t];
+        const float* cs = cos_sin + pos * 64;
+        const float c = cs[pair];
+        const float s = cs[32 + pair];
+        const float ve = __bfloat162float(q_in[base + 64 + pair * 2]);
+        const float vo = __bfloat162float(q_in[base + 64 + pair * 2 + 1]);
+        const float rot = is_odd ? (vo * c + ve * s) : (ve * c - vo * s);
+        v = __bfloat162float(__float2bfloat16(rot));
+    }
+
+    float a = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    __shared__ float sm[4];
+    if (lane == 0) sm[warp] = a;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 4) ? sm[lane] : 0.0f;
+        for (int off = 2; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+        if (lane == 0) sm[0] = fmaxf(m, 1e-4f);
+    }
+    __syncthreads();
+
+    const float q_scale = exp2f(ceilf(log2f(__fdiv_rn(sm[0], 448.0f))));
+    const float qv_f = __fdiv_rn(v, q_scale);
+    q_fp8[base + d] = __nv_fp8_e4m3(fminf(fmaxf(qv_f, -448.0f), 448.0f));
+    if (d == 0) {
+        const float w = __bfloat162float(weights_in[static_cast<int64_t>(t) * 32 + h]);
+        weights_out[static_cast<int64_t>(t) * 32 + h] = w * q_scale * softmax_scale * head_scale;
+    }
+}
+
+// 6. Convert request-local compressed indices -> global FlashMLA paged slots
+__global__ void k_local_to_global_topk(
+    const int32_t* __restrict__ local_topk,
+    const int32_t* __restrict__ block_table,
+    int32_t ld_bt,
+    const int32_t* __restrict__ seq_of_row,
+    const int32_t* __restrict__ comp_len,
+    int32_t* __restrict__ global_out,
+    int32_t* __restrict__ topk_len_out,
+    int32_t R,
+    int32_t topk,
+    int32_t rpp) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    const int32_t clen = comp_len[r];
+    const int32_t seq = seq_of_row[r];
+    const int32_t out_len = (clen < topk) ? clen : topk;
+    if (threadIdx.x == 0) topk_len_out[r] = (out_len > 0) ? out_len : 0;
+    const int32_t* bt = (seq >= 0) ? (block_table + static_cast<int64_t>(seq) * ld_bt) : nullptr;
+    int32_t* dst = global_out + static_cast<int64_t>(r) * topk;
+    for (int j = threadIdx.x; j < topk; j += blockDim.x) {
+        int32_t g = -1;
+        if (bt && j < out_len) {
+            const int32_t loc = local_topk ? local_topk[static_cast<int64_t>(r) * topk + j] : j;
+            if (loc >= 0 && loc < clen) {
+                const int32_t blk = loc / rpp;
+                const int32_t off = loc % rpp;
+                if (blk < ld_bt) {
+                    const int32_t pg = bt[blk];
+                    if (pg >= 0) g = pg * rpp + off;
+                }
+            }
+        }
+        dst[j] = g;
+    }
+}
+
+}  // namespace
+
+cudaError_t launch_build_cos_sin_c0(cudaStream_t stream, float* cos_sin_f32, int32_t max_pos) {
+    if (max_pos <= 0) return cudaSuccess;
+    dim3 blk(32, 8);
+    dim3 grd((max_pos + 7) / 8);
+    k_build_cos_sin_c0<<<grd, blk, 0, stream>>>(cos_sin_f32, max_pos);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_compress_norm(cudaStream_t stream,
+                                 const float* kv_score_f32,
+                                 const int64_t* positions,
+                                 float* state_ring_f32,
+                                 const int64_t* state_slots,
+                                 const int32_t* qsl,
+                                 const int32_t* tok_to_req,
+                                 const void* comp_norm_bf16,
+                                 void* latent_bf16,
+                                 int32_t num_tokens,
+                                 int32_t num_reqs,
+                                 int32_t state_block,
+                                 int32_t compress_ratio,
+                                 float eps) {
+    if (num_tokens <= 0) return cudaSuccess;
+    const int32_t nreq = (compress_ratio == 2) ? num_reqs : 0;
+    const int32_t grid = nreq + (num_tokens + compress_ratio - 1) / compress_ratio;
+    k_compress_norm_512<<<grid, 512, 0, stream>>>(
+        kv_score_f32, positions, state_ring_f32, state_slots, qsl, tok_to_req,
+        static_cast<const __nv_bfloat16*>(comp_norm_bf16),
+        static_cast<__nv_bfloat16*>(latent_bf16),
+        num_tokens, nreq, state_block, compress_ratio, eps);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_rope_quant_insert_v4(cudaStream_t stream,
+                                        const void* latent_bf16,
+                                        const int64_t* positions,
+                                        const float* cos_sin_f32,
+                                        uint8_t* kv_cache_u8,
+                                        const int64_t* cache_slots,
+                                        int32_t num_tokens,
+                                        int64_t cache_stride_bytes,
+                                        int32_t cache_block,
+                                        int32_t compress_ratio) {
+    if (num_tokens <= 0) return cudaSuccess;
+    k_rope_quant_insert_v4_512<<<num_tokens, 512, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(latent_bf16),
+        positions, cos_sin_f32, kv_cache_u8, cache_slots,
+        num_tokens, cache_stride_bytes, cache_block, compress_ratio);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_indexer_k_norm_rope_store(cudaStream_t stream,
+                                             const void* k_pre_bf16,
+                                             const int64_t* positions,
+                                             const float* cos_sin_f32,
+                                             const void* k_norm_bf16,
+                                             uint8_t* k_cache_u8,
+                                             const int64_t* cache_slots,
+                                             int32_t num_tokens,
+                                             int64_t cache_stride_bytes,
+                                             int32_t cache_block,
+                                             int32_t compress_ratio,
+                                             float eps) {
+    if (num_tokens <= 0) return cudaSuccess;
+    k_indexer_k_norm_rope_store_128<<<num_tokens, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(k_pre_bf16),
+        positions, cos_sin_f32,
+        static_cast<const __nv_bfloat16*>(k_norm_bf16),
+        k_cache_u8, cache_slots, num_tokens,
+        cache_stride_bytes, cache_block, compress_ratio, eps);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_indexer_q_rope_quant(cudaStream_t stream,
+                                        const int64_t* positions,
+                                        const void* q_bf16,
+                                        const float* cos_sin_f32,
+                                        const void* weights_bf16,
+                                        void* q_fp8,
+                                        float* weights_out_f32,
+                                        int32_t num_tokens,
+                                        float softmax_scale,
+                                        float head_scale) {
+    if (num_tokens <= 0) return cudaSuccess;
+    dim3 grd(num_tokens, 32);
+    k_indexer_q_rope_quant_128<<<grd, 128, 0, stream>>>(
+        positions,
+        static_cast<const __nv_bfloat16*>(q_bf16),
+        cos_sin_f32,
+        static_cast<const __nv_bfloat16*>(weights_bf16),
+        static_cast<__nv_fp8_e4m3*>(q_fp8),
+        weights_out_f32, num_tokens, softmax_scale, head_scale);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_local_to_global_topk(cudaStream_t stream,
+                                        const int32_t* local_topk,
+                                        const int32_t* block_table,
+                                        int32_t ld_bt,
+                                        const int32_t* seq_of_row,
+                                        const int32_t* comp_len,
+                                        int32_t* global_out,
+                                        int32_t* topk_len_out,
+                                        int32_t R,
+                                        int32_t topk,
+                                        int32_t rpp) {
+    if (R <= 0) return cudaSuccess;
+    k_local_to_global_topk<<<R, 256, 0, stream>>>(
+        local_topk, block_table, ld_bt, seq_of_row, comp_len,
+        global_out, topk_len_out, R, topk, rpp);
     return cudaGetLastError();
 }
 

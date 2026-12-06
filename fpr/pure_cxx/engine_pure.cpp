@@ -27,6 +27,8 @@
 #include "../kernels/attn_dense/ropeq64_cabi.h"
 #include "../kernels/attn_dense/w8a16_cabi.h"
 #include "../kernels/engram/engram_cabi.h"
+#include "../kernels/indexer2f/idx2f_fcand8_cabi.h"
+#include "../kernels/indexer2f/idx2f_topk_cabi.h"
 #include "../kernels/mhc_fuse/mhcf_cabi.h"
 #include "../kernels/moe_v4/moe_v4_cabi.h"
 #include "../kernels/moe_x2/moe_x2_cabi.h"
@@ -64,8 +66,16 @@ constexpr int kVocabShard = 32320;      // 129280 / 4
 constexpr int kPageTokens = 64;
 constexpr int kWinPageTokens = 32;
 constexpr int kKvBytesPerTokV4 = 584;   // 576 raw + 8 ue8m0 scales
-constexpr int kKvPageBytesV4 = kPageTokens * kKvBytesPerTokV4;     // 37,376 bytes
-constexpr int kWinPageBytesV4 = kWinPageTokens * kKvBytesPerTokV4; // 18,688 bytes
+constexpr int kIdxKeyBytes = 132;       // 128 fp8 + 4 fp32 scale
+// Exact geometry.py 576-byte aligned per-layer page strides:
+constexpr int kWinLayerPageBytes = 19008;  // ceil_576(32 * 584)
+constexpr int kCompPageBytesCR2 = 19008;   // ceil_576(32 * 584) for L2, L8, L14
+constexpr int kCompPageBytesCR1 = 37440;   // ceil_576(64 * 584) for L20
+constexpr int kIdxPageBytesCR2 = 4608;     // ceil_576(32 * 132) for L2, L8, L14
+constexpr int kIdxPageBytesCR1 = 8640;     // ceil_576(64 * 132) for L20
+constexpr int kMaxBtCols = 10240;          // 655,360 / 64
+constexpr int kImageRouteLo = 129264;
+constexpr int kImageRouteHi = 129268;
 constexpr float kRmsEps = 1e-20f;
 constexpr float kHcEps = 1e-6f;
 constexpr int kHcSinkhornIters = 20;
@@ -79,7 +89,7 @@ constexpr int kCompressRatio[kNumLayers] = {
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
 };
 
-// Which KV pool index (0..3 for layers {2,8,14,20}, or -1 for window L0/L1) each layer uses
+// Which KV pool index (0..3 for layers {2,8,14,20}, or -1 for window-only L0/L1) each layer uses
 inline int kv_pool_of_layer(int L) {
     if (L < 2) return -1;
     if (L < 8) return 0;   // source L2
@@ -90,6 +100,18 @@ inline int kv_pool_of_layer(int L) {
 
 inline bool is_kv_source_layer(int L) {
     return L == 2 || L == 8 || L == 14 || L == 20;
+}
+
+inline bool is_index_layer(int L) {
+    return L == 2 || L == 8 || L == 14 || L == 20 || L == 24 || L == 28 || L == 32 || L == 36;
+}
+
+inline int comp_page_bytes_of_pool(int pool) {
+    return (pool < 3) ? kCompPageBytesCR2 : kCompPageBytesCR1;
+}
+
+inline int idx_page_bytes_of_pool(int pool) {
+    return (pool < 3) ? kIdxPageBytesCR2 : kIdxPageBytesCR1;
 }
 
 inline bool is_engram_layer(int L) {
@@ -245,6 +267,16 @@ struct PureKernelTable {
     FprCabiFn moe_v4r_route2r = nullptr;
     FprCabiFn moe_x2_init = nullptr;
     FprCabiFn moe_x2_run_w4a8 = nullptr;
+    FprCabiFn idx_f8_init = nullptr;
+    FprCabiFn idx_f8_prep = nullptr;
+    FprCabiFn idx_f8_logits = nullptr;
+    FprCabiFn idx_f8_logits_dense = nullptr;
+    FprCabiFn idx_f8_remap = nullptr;
+    FprCabiFn idx_topk_init = nullptr;
+    FprCabiFn idx_topk_block_max = nullptr;
+    FprCabiFn idx_topk_topk = nullptr;
+    FprCabiFn idx_topk_select_blocks = nullptr;
+    FprCabiFn idx_topk_prep2 = nullptr;
     FprCabiFn dg_fp8_gemm_nt = nullptr;
     FprCabiFn dg_fp8_einsum = nullptr;
     FprCabiFn fmla_sched_meta = nullptr;
@@ -260,7 +292,8 @@ struct PureKernelTable {
     const FprExtTable* open_table(const std::string& path, const char* sym, std::string* err) {
         void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) {
-            if (err) *err = "dlopen(" + path + "): " + (dlerror() ? dlerror() : "?");
+            const char* de = dlerror();
+            if (err) *err = "dlopen(" + path + "): " + (de ? de : "?");
             return nullptr;
         }
         dl_handles.push_back(h);
@@ -310,10 +343,12 @@ struct PureKernelTable {
         const FprExtTable* t_mv4 = load("libfpr_k_moe_v4.so", "fpr_moe_v4_table");
         const FprExtTable* t_mv4r = load("libfpr_k_moe_v4r.so", "fpr_moe_v4r_table");
         const FprExtTable* t_mx2 = load("libfpr_k_moe_x2.so", "fpr_moe_x2_table");
+        const FprExtTable* t_if8 = load("libfpr_k_idx2f_fcand8.so", "fpr_idx2f_fcand8_table");
+        const FprExtTable* t_itk = load("libfpr_k_idx2f_topk.so", "fpr_idx2f_topk_table");
         const FprExtTable* t_dg = load("libfpr_dg_pure.so", "fpr_dg_table");
         const FprExtTable* t_fm = load("libfpr_flashmla_pure.so", "fpr_flashmla_table");
         if (!t_pc || !t_mhcf || !t_mhc || !t_ad || !t_gk || !t_w8 || !t_eg ||
-            !t_cm || !t_mv4 || !t_mv4r || !t_mx2 || !t_dg || !t_fm) {
+            !t_cm || !t_mv4 || !t_mv4r || !t_mx2 || !t_if8 || !t_itk || !t_dg || !t_fm) {
             return false;
         }
 
@@ -366,6 +401,16 @@ struct PureKernelTable {
                R(t_mv4r, "moe_v4r.route2r", sizeof(MoeV4Route2rArgs), moe_v4r_route2r) &&
                R(t_mx2, "moe_x2.init", sizeof(FprMoeX2InitArgs), moe_x2_init) &&
                R(t_mx2, "moe_x2.run_w4a8", sizeof(FprMoeX2RunArgs), moe_x2_run_w4a8) &&
+               R(t_if8, "idx2f_fcand8.init", sizeof(FprIdx2fFcand8InitArgs), idx_f8_init) &&
+               R(t_if8, "idx2f_fcand8.prep", sizeof(FprIdx2fFcand8PrepArgs), idx_f8_prep) &&
+               R(t_if8, "idx2f_fcand8.logits", sizeof(FprIdx2fFcand8LogitsArgs), idx_f8_logits) &&
+               R(t_if8, "idx2f_fcand8.logits_dense", sizeof(FprIdx2fFcand8LogitsDenseArgs), idx_f8_logits_dense) &&
+               R(t_if8, "idx2f_fcand8.remap", sizeof(FprIdx2fFcand8RemapArgs), idx_f8_remap) &&
+               R(t_itk, "idx2f_topk.init", sizeof(FprIdx2fTopkInitArgs), idx_topk_init) &&
+               R(t_itk, "idx2f_topk.block_max", sizeof(FprIdx2fTopkBlockMaxArgs), idx_topk_block_max) &&
+               R(t_itk, "idx2f_topk.topk", sizeof(FprIdx2fTopkTopkArgs), idx_topk_topk) &&
+               R(t_itk, "idx2f_topk.select_blocks", sizeof(FprIdx2fTopkSelectBlocksArgs), idx_topk_select_blocks) &&
+               R(t_itk, "idx2f_topk.prep2", sizeof(FprIdx2fTopkPrep2Args), idx_topk_prep2) &&
                R(t_dg, "dg.fp8_gemm_nt", sizeof(FprDgGemmArgs), dg_fp8_gemm_nt) &&
                R(t_dg, "dg.fp8_einsum", sizeof(FprDgEinsumArgs), dg_fp8_einsum) &&
                R(t_fm, "flashmla.sched_meta", sizeof(FprFlashMlaSchedMetaArgs), fmla_sched_meta) &&
@@ -380,8 +425,11 @@ struct LayerWeights {
     DevBuf ff_fnf, sf, bf, nf;
     // MLA Attention (BF16)
     DevBuf wqkv_a, q_norm, kv_norm, wq_b, wo_aT, wo_b, sink;
-    // MoE dense (TP4 sharded shared expert + router)
-    DevBuf sw13, sw2, gate_w, gate_b;
+    // Compressor & DSA Sparse Indexer (BF16, loaded on index / KV-source layers)
+    DevBuf idx_wq_b, idx_wp;                    // L in {2,8,14,20,24,28,32,36}
+    DevBuf comp_w, comp_norm, idx_wk, idx_k_norm; // L in {2,8,14,20}
+    // MoE dense (TP4 sharded shared expert + router + multimodal bias_vl)
+    DevBuf sw13, sw2, gate_w, gate_b, bias_vl;
     // MoE routed experts (TP4 sharded FP4 W4A8)
     DevBuf w13, s13, w2, s2;
 };
@@ -403,28 +451,48 @@ struct RankState {
     DevBuf embed;      // bf16 [129280, 5120]
     DevBuf head;       // bf16 [32320, 5120]
     DevBuf norm_w;     // fp32 [5120]
+    DevBuf cos_sin_c0; // fp32 [1048576, 64] (plain theta=10000 RoPE for L0, L1)
     DevBuf cos_sin_c1; // fp32 [1048576, 64]
     DevBuf cos_sin_c2; // fp32 [1048576, 64]
     DevBuf token_map;  // int32 [129280]
     EngramLayerWeights engram_w[2];  // L1, L14
     LayerWeights layers[kNumLayers];
 
-    // KV Cache pools (4 compressed pools for L2,L8,L14,L20 + 2 window pools for L0,L1)
-    DevBuf kv_pools[4];
-    DevBuf win_pools[2];
+    // KV Cache pools:
+    //   win_pools[40]: 32-token sliding window per layer (stride 19,008 B)
+    //   comp_pools[4]: compressed V4 KV for L2, L8, L14 (stride 19,008 B) and L20 (stride 37,440 B)
+    //   idx_pools[4]:  132-B FP8 index keys for L2, L8, L14 (stride 4,608 B) and L20 (stride 8,640 B)
+    //   comp_rings[3]: CR2 compressor state rings [max_seqs, 8, 1024] fp32 for L2, L8, L14
+    DevBuf win_pools[kNumLayers];
+    DevBuf comp_pools[4];
+    DevBuf idx_pools[4];
+    DevBuf comp_rings[3];
 
     // Pre-allocated activation & scratch workspaces (ZERO malloc in hot path!)
     DevBuf token_ids_d;      // int32 [max_R]
     DevBuf pos_d;            // int64 [max_R]
-    DevBuf slot_map_d;       // int64 [max_R] (paged KV slots)
-    DevBuf win_slot_map_d;   // int64 [max_R] (window KV slots for L0, L1)
+    DevBuf valid_d;          // uint8 [max_R]
+    DevBuf seq_of_row_d;     // int32 [max_R]
+    DevBuf qsl_d;            // int32 [max_seqs + 1]
+    DevBuf bt_d;             // int32 [max_seqs, kMaxBtCols]
+    DevBuf bt_row_d;         // int32 [max_R, kMaxBtCols] (for per-row next_n=1 dense indexer)
+    DevBuf comp_slot_cr1_d;  // int64 [max_R]
+    DevBuf comp_slot_cr2_d;  // int64 [max_R]
+    DevBuf ring_slot_d;      // int64 [max_R]
+    DevBuf comp_len_cr1_d;   // int32 [max_R]
+    DevBuf comp_len_cr2_d;   // int32 [max_R]
+    DevBuf win_slot_map_d;   // int64 [max_R] (window KV slots for all 40 layers)
     DevBuf win_indices_d;    // int32 [max_R, 128] (sliding window KV token indices)
     DevBuf win_len_d;        // int32 [max_R]
     DevBuf rs_a, rs_b;       // bf16 [max_R, 4, 5120]
     DevBuf post_a, post_b;   // fp32 [max_R, 4]
     DevBuf comb_a, comb_b;   // fp32 [max_R, 16]
     DevBuf pre_a, pre_b;     // fp32 [max_R, 4]
-    DevBuf mhc_scratch;      // fp32 scratch for mhcf
+    DevBuf zero_y;           // bf16 [max_R, 5120] (constant zeros for Engram identity boundary)
+    DevBuf zero_post;        // fp32 [max_R, 4] (constant zeros)
+    DevBuf eye_comb;         // fp32 [max_R, 16] (constant I_4)
+    DevBuf mhc_scratch;      // fp32 [max_R * 4000] scratch for mhcf
+    DevBuf ptok_d;           // int32 [max_R] prescale exponents from pre-FFN mhcf -> moe_raw router
     DevBuf x_buf;            // bf16 [max_R, 5120]
     DevBuf y_buf;            // bf16 [max_R, 5120]
     DevBuf qkv_a;            // bf16 [max_R, 1792]
@@ -433,7 +501,18 @@ struct RankState {
     DevBuf q_buf;            // bf16 [max_R, 64, 512]
     DevBuf o_buf;            // bf16 [max_R, 64, 512]
     DevBuf o_a_buf;          // bf16 [max_R, 8, 1024]
-    DevBuf kv_gather_buf;    // bf16 [max_kv_gather, 512]
+    // Compressor & Indexer workspaces
+    DevBuf comp_score_f32;   // fp32 [max_R, 1024]
+    DevBuf comp_latent;      // bf16 [max_R, 512]
+    DevBuf idx_k_pre;        // bf16 [max_R, 128]
+    DevBuf idx_w_bf16;       // bf16 [max_R, 32]
+    DevBuf idx_q_bf16;       // bf16 [max_R, 4096]
+    DevBuf idx_q_fp8;        // fp8  [max_R, 32, 128]
+    DevBuf idx_w_out;        // fp32 [max_R, 32]
+    DevBuf idx_logits_f32;   // fp32 [32 MiB chunked scoring workspace]
+    DevBuf idx_bmax_f32;     // fp32 [max_idx_chunk, 32768]
+    DevBuf idx_local_topk;   // int32 [max_R, 512]
+    DevBuf idx_slow_cnt;     // int32 [4]
     DevBuf fmla_indices;     // int32 [max_R, 512]
     DevBuf fmla_topk_len;    // int32 [max_R]
     DevBuf fmla_lse;         // fp32 [max_R, 64]
@@ -445,7 +524,10 @@ struct RankState {
 
     // MoE + NVLink P2P comm buffers
     DevBuf gate_logits;      // fp32 [max_R, 384]
+    DevBuf moe_ids_d;        // int32 [max_R, 6]
+    DevBuf moe_wts_d;        // fp32 [max_R, 6]
     DevBuf route_row;        // u8 [max_R, 64]
+    DevBuf route_row_vl;     // u8 [max_R, 64] (scratch for bias_vl image rows)
     DevBuf ag_x;             // bf16 [4 * max_R, 5120]
     DevBuf ag_route;         // u8 [4 * max_R, 64]
     DevBuf ag_flag, ag_epoch;
@@ -633,24 +715,36 @@ struct FprEnginePure::Impl {
         std::vector<std::string> rank_errs(W);
         std::vector<std::thread> threads;
 
-        // Read final norm.weight (bf16/f32 -> f32[5120]) once on host
-        std::vector<float> norm_w_f32(kHidden, 1.0f);
-        if (sf_idx && sf_idx->has("norm.weight")) {
-            TensorView tv = sf_idx->get("norm.weight");
-            if (tv.dtype == DType::F32 && tv.nbytes == kHidden * 4) {
-                std::memcpy(norm_w_f32.data(), tv.data, tv.nbytes);
-            } else if (tv.dtype == DType::BF16 && tv.nbytes == kHidden * 2) {
-                const uint16_t* b = reinterpret_cast<const uint16_t*>(tv.data);
-                for (int i = 0; i < kHidden; ++i) {
-                    uint32_t u = static_cast<uint32_t>(b[i]) << 16;
-                    std::memcpy(&norm_w_f32[i], &u, 4);
-                }
+        // Read final norm.weight + per-layer bias_vl (bf16/f32 -> f32) once on host
+        auto read_sf_f32 = [&](const std::string& name, size_t n, std::vector<float>* dst) -> bool {
+            if (!sf_idx || !sf_idx->has(name)) return false;
+            TensorView tv = sf_idx->get(name);
+            dst->resize(n);
+            if (tv.dtype == DType::F32 && tv.nbytes == n * 4) {
+                std::memcpy(dst->data(), tv.data, tv.nbytes);
+                return true;
             }
+            if (tv.dtype == DType::BF16 && tv.nbytes == n * 2) {
+                const uint16_t* b = reinterpret_cast<const uint16_t*>(tv.data);
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+                    std::memcpy(&(*dst)[i], &u, 4);
+                }
+                return true;
+            }
+            return false;
+        };
+
+        std::vector<float> norm_w_f32(kHidden, 1.0f);
+        read_sf_f32("norm.weight", kHidden, &norm_w_f32);
+        std::vector<std::vector<float>> bias_vl_host(kNumLayers);
+        for (int L = 0; L < kNumLayers; ++L) {
+            read_sf_f32("layers." + std::to_string(L) + ".ffn.gate.bias_vl", kNumExperts, &bias_vl_host[L]);
         }
 
         for (int r = 0; r < W; ++r) {
             threads.emplace_back([&, r]() {
-                rank_errs[r] = init_rank(r, norm_w_f32);
+                rank_errs[r] = init_rank(r, norm_w_f32, bias_vl_host);
             });
         }
         for (auto& th : threads) th.join();
@@ -687,6 +781,9 @@ struct FprEnginePure::Impl {
         }
 
         // Size KV pools across all 4 GPUs symmetrically based on minimum free VRAM
+        // Exact geometry.py accounting:
+        //   paged page = 116,928 B = 3*(19008+4608) + (37440+8640)
+        //   window page (40 layers) = 40 * 19,008 B = 760,320 B
         size_t min_free = std::numeric_limits<size_t>::max();
         for (int r = 0; r < W; ++r) {
             cudaSetDevice(r);
@@ -697,22 +794,32 @@ struct FprEnginePure::Impl {
         // Leave 10 GiB headroom per GPU for CUDA driver/runtime/workspace safety
         const size_t reserve = 10ULL << 30;
         const size_t avail = (min_free > reserve) ? (min_free - reserve) : 0;
-        // 4 compressed KV pools + 2 window KV pools = 6 pools of 37,376 B/page
-        int64_t auto_kv_pages = static_cast<int64_t>((avail * 80 / 100) / (4ULL * kKvPageBytesV4));
-        int64_t auto_win_pages = static_cast<int64_t>((avail * 15 / 100) / (2ULL * kWinPageBytesV4));
+        const size_t win_budget = std::min<size_t>(1400ULL << 20, avail * 10 / 100);
+        const size_t kv_budget = (avail > win_budget) ? (avail - win_budget) : 0;
+        const size_t bytes_per_paged = 116928ULL;
+        const size_t bytes_per_win = static_cast<size_t>(kNumLayers) * kWinLayerPageBytes;
+        int64_t auto_kv_pages = static_cast<int64_t>(kv_budget / bytes_per_paged);
+        int64_t auto_win_pages = static_cast<int64_t>(win_budget / bytes_per_win);
         kv_pages = (cfg.num_kv_pages_per_rank > 0) ? cfg.num_kv_pages_per_rank : std::max<int64_t>(256, auto_kv_pages);
         win_pages = (cfg.num_win_pages_per_rank > 0) ? cfg.num_win_pages_per_rank : std::max<int64_t>(128, auto_win_pages);
 
         for (int r = 0; r < W; ++r) {
             for (int p = 0; p < 4; ++p) {
-                if (!ranks[r]->kv_pools[p].alloc(r, static_cast<size_t>(kv_pages) * kKvPageBytesV4, false)) {
-                    if (err) *err = "OOM allocating KV pool on rank " + std::to_string(r);
+                if (!ranks[r]->comp_pools[p].alloc(r, static_cast<size_t>(kv_pages) * comp_page_bytes_of_pool(p), false) ||
+                    !ranks[r]->idx_pools[p].alloc(r, static_cast<size_t>(kv_pages) * idx_page_bytes_of_pool(p), false)) {
+                    if (err) *err = "OOM allocating paged comp/idx pool on rank " + std::to_string(r);
                     return false;
                 }
             }
-            for (int p = 0; p < 2; ++p) {
-                if (!ranks[r]->win_pools[p].alloc(r, static_cast<size_t>(win_pages) * kWinPageBytesV4, false)) {
-                    if (err) *err = "OOM allocating window KV pool on rank " + std::to_string(r);
+            for (int L = 0; L < kNumLayers; ++L) {
+                if (!ranks[r]->win_pools[L].alloc(r, static_cast<size_t>(win_pages) * kWinLayerPageBytes, false)) {
+                    if (err) *err = "OOM allocating window pool L" + std::to_string(L) + " on rank " + std::to_string(r);
+                    return false;
+                }
+            }
+            for (int p = 0; p < 3; ++p) {
+                if (!ranks[r]->comp_rings[p].alloc(r, static_cast<size_t>(cfg.max_seqs) * 8 * 1024 * sizeof(float), true)) {
+                    if (err) *err = "OOM allocating CR2 compressor ring on rank " + std::to_string(r);
                     return false;
                 }
             }
@@ -724,7 +831,8 @@ struct FprEnginePure::Impl {
         return true;
     }
 
-    std::string init_rank(int r, const std::vector<float>& norm_w_f32) {
+    std::string init_rank(int r, const std::vector<float>& norm_w_f32,
+                          const std::vector<std::vector<float>>& bias_vl_host) {
         if (cudaSetDevice(r) != cudaSuccess) return "cudaSetDevice failed";
         RankState& rs = *ranks[r];
         rs.rank = r;
@@ -740,6 +848,8 @@ struct FprEnginePure::Impl {
         { MoeV4InitArgs a{r, 0}; if (kernels.moe_v4_init(&a) != FPR_OK) return "moe_v4.init failed"; }
         { MoeV4InitArgs a{r, 0}; if (kernels.moe_v4r_init(&a) != FPR_OK) return "moe_v4r.init failed"; }
         { FprMoeX2InitArgs a{r, 0}; if (kernels.moe_x2_init(&a) != FPR_OK) return "moe_x2.init failed"; }
+        { FprIdx2fFcand8InitArgs a{call}; if (kernels.idx_f8_init(&a) != FPR_OK) return "idx2f_fcand8.init failed"; }
+        { FprIdx2fTopkInitArgs a{call}; if (kernels.idx_topk_init(&a) != FPR_OK) return "idx2f_topk.init failed"; }
 
         // Allocate 64 MiB pinned staging buffer for fast parallel weight DMA
         const size_t stage_bytes = 64ULL << 20;
@@ -765,13 +875,18 @@ struct FprEnginePure::Impl {
                                              *te, stage, stage_bytes, dst, &err);
         };
 
-        // Load global weights
+        // Load global weights + build cos_sin_c0 (ratio=0 plain theta=10000 RoPE for L0/L1)
         if (!load_one("embed_v1", "", &rs.embed) ||
             !load_one("head_r" + std::to_string(r) + "_v1", "", &rs.head) ||
             !load_one("cos_sin_c1_v1", "", &rs.cos_sin_c1) ||
             !load_one("cos_sin_c2_v1", "", &rs.cos_sin_c2)) {
             free_stage();
             return err;
+        }
+        if (!rs.cos_sin_c0.alloc(r, (1ULL << 20) * 64 * sizeof(float)) ||
+            launch_build_cos_sin_c0(rs.stream, static_cast<float*>(rs.cos_sin_c0.ptr), 1 << 20) != cudaSuccess) {
+            free_stage();
+            return "cos_sin_c0 build failed";
         }
         if (!rs.norm_w.alloc(r, kHidden * sizeof(float)) ||
             cudaMemcpyAsync(rs.norm_w.ptr, norm_w_f32.data(), kHidden * sizeof(float),
@@ -802,7 +917,7 @@ struct FprEnginePure::Impl {
             }
         }
 
-        // Load all 40 layers (mHC + MLA Attention + MoE dense + MoE FP4 routed experts)
+        // Load all 40 layers (mHC + MLA Attention + Compressor/Indexer + MoE dense + MoE FP4 routed experts)
         std::vector<float> fa_host(24 * 20480), fnf_host(24 * 20480);
         auto load_mhc_fnf = [&](const std::string& key, const std::string& tname, DevBuf* dst) -> bool {
             auto it = wcache_idx.find(key);
@@ -855,6 +970,31 @@ struct FprEnginePure::Impl {
                 free_stage();
                 return err;
             }
+            if (!bias_vl_host[L].empty()) {
+                if (!lw.bias_vl.alloc(r, kNumExperts * sizeof(float)) ||
+                    cudaMemcpyAsync(lw.bias_vl.ptr, bias_vl_host[L].data(),
+                                    kNumExperts * sizeof(float), cudaMemcpyHostToDevice, rs.stream) != cudaSuccess) {
+                    free_stage();
+                    return "bias_vl upload failed";
+                }
+            }
+            if (is_index_layer(L)) {
+                const std::string idx_k = "eng_idxw_L" + sl + "_v1";
+                if (!load_one(idx_k, "idx_wq_b", &lw.idx_wq_b) ||
+                    !load_one(idx_k, "idx_wp", &lw.idx_wp)) {
+                    free_stage();
+                    return err;
+                }
+                if (is_kv_source_layer(L)) {
+                    if (!load_one(idx_k, "comp_w", &lw.comp_w) ||
+                        !load_one(idx_k, "comp_norm", &lw.comp_norm) ||
+                        !load_one(idx_k, "idx_wk", &lw.idx_wk) ||
+                        !load_one(idx_k, "idx_k_norm", &lw.idx_k_norm)) {
+                        free_stage();
+                        return err;
+                    }
+                }
+            }
         }
         cudaStreamSynchronize(rs.stream);
         free_stage();
@@ -869,7 +1009,16 @@ struct FprEnginePure::Impl {
         bool ok =
             rs.token_ids_d.alloc(r, R * sizeof(int32_t)) &&
             rs.pos_d.alloc(r, R * sizeof(int64_t)) &&
-            rs.slot_map_d.alloc(r, R * sizeof(int64_t)) &&
+            rs.valid_d.alloc(r, R * sizeof(uint8_t)) &&
+            rs.seq_of_row_d.alloc(r, R * sizeof(int32_t)) &&
+            rs.qsl_d.alloc(r, (S + 1) * sizeof(int32_t)) &&
+            rs.bt_d.alloc(r, S * kMaxBtCols * sizeof(int32_t), true) &&
+            rs.bt_row_d.alloc(r, R * kMaxBtCols * sizeof(int32_t), true) &&
+            rs.comp_slot_cr1_d.alloc(r, R * sizeof(int64_t)) &&
+            rs.comp_slot_cr2_d.alloc(r, R * sizeof(int64_t)) &&
+            rs.ring_slot_d.alloc(r, R * sizeof(int64_t)) &&
+            rs.comp_len_cr1_d.alloc(r, R * sizeof(int32_t)) &&
+            rs.comp_len_cr2_d.alloc(r, R * sizeof(int32_t)) &&
             rs.win_slot_map_d.alloc(r, R * sizeof(int64_t)) &&
             rs.win_indices_d.alloc(r, R * 128 * sizeof(int32_t)) &&
             rs.win_len_d.alloc(r, R * sizeof(int32_t)) &&
@@ -881,7 +1030,11 @@ struct FprEnginePure::Impl {
             rs.comb_b.alloc(r, R * 16 * sizeof(float)) &&
             rs.pre_a.alloc(r, R * 4 * sizeof(float)) &&
             rs.pre_b.alloc(r, R * 4 * sizeof(float)) &&
-            rs.mhc_scratch.alloc(r, (R * 250 + 64 + R * kHidden / 2) * sizeof(float)) &&
+            rs.zero_y.alloc(r, R * kHidden * 2, true) &&
+            rs.zero_post.alloc(r, R * 4 * sizeof(float), true) &&
+            rs.eye_comb.alloc(r, R * 16 * sizeof(float), true) &&
+            rs.mhc_scratch.alloc(r, R * 4000 * sizeof(float)) &&
+            rs.ptok_d.alloc(r, R * sizeof(int32_t), true) &&
             rs.x_buf.alloc(r, R * kHidden * 2) &&
             rs.y_buf.alloc(r, R * kHidden * 2) &&
             rs.qkv_a.alloc(r, R * (kQLora + kKvLora) * 2) &&
@@ -890,6 +1043,17 @@ struct FprEnginePure::Impl {
             rs.q_buf.alloc(r, R * kNumHeads * kHeadDim * 2) &&
             rs.o_buf.alloc(r, R * kNumHeads * kHeadDim * 2) &&
             rs.o_a_buf.alloc(r, R * kOGroups * kOLora * 2) &&
+            rs.comp_score_f32.alloc(r, R * 1024 * sizeof(float)) &&
+            rs.comp_latent.alloc(r, R * 512 * 2) &&
+            rs.idx_k_pre.alloc(r, R * 128 * 2) &&
+            rs.idx_w_bf16.alloc(r, R * 32 * 2) &&
+            rs.idx_q_bf16.alloc(r, R * 4096 * 2) &&
+            rs.idx_q_fp8.alloc(r, R * 32 * 128) &&
+            rs.idx_w_out.alloc(r, R * 32 * sizeof(float)) &&
+            rs.idx_logits_f32.alloc(r, 32ULL << 20) &&
+            rs.idx_bmax_f32.alloc(r, 128ULL * 32768 * sizeof(float)) &&
+            rs.idx_local_topk.alloc(r, R * 512 * sizeof(int32_t)) &&
+            rs.idx_slow_cnt.alloc(r, 4 * sizeof(int32_t), true) &&
             rs.fmla_indices.alloc(r, R * 512 * sizeof(int32_t)) &&
             rs.fmla_topk_len.alloc(r, R * sizeof(int32_t)) &&
             rs.fmla_lse.alloc(r, R * kNumHeads * sizeof(float)) &&
@@ -899,7 +1063,10 @@ struct FprEnginePure::Impl {
             rs.fmla_lse_accum.alloc(r, (R + 132) * kNumHeads * sizeof(float)) &&
             rs.fmla_o_accum.alloc(r, (R + 132) * kNumHeads * kHeadDim * sizeof(float)) &&
             rs.gate_logits.alloc(r, R * kNumExperts * sizeof(float)) &&
+            rs.moe_ids_d.alloc(r, R * kTopKExperts * sizeof(int32_t)) &&
+            rs.moe_wts_d.alloc(r, R * kTopKExperts * sizeof(float)) &&
             rs.route_row.alloc(r, R * 64) &&
+            rs.route_row_vl.alloc(r, R * 64) &&
             rs.ag_x.alloc(r, WR * kHidden * 2) &&
             rs.ag_route.alloc(r, WR * 64) &&
             rs.ag_flag.alloc(r, 64, true) &&
@@ -935,6 +1102,11 @@ struct FprEnginePure::Impl {
             rs.argmax_val_d.alloc(r, S * sizeof(float));
 
         if (!ok) return "workspace cudaMalloc failed";
+        // Initialize constant identity comb matrix [R, 4, 4] for Engram identity-mode boundary
+        launch_mhc_init_mix(rs.stream, static_cast<float*>(rs.zero_post.ptr),
+                            static_cast<float*>(rs.eye_comb.ptr),
+                            static_cast<float*>(rs.pre_a.ptr), static_cast<int32_t>(R));
+        cudaStreamSynchronize(rs.stream);
         return "";
     }
 
@@ -1021,7 +1193,7 @@ struct FprEnginePure::Impl {
             return fpr::Status::OK;
         }
 
-        // 2. Execute page copies if scheduled (across ranks over NVLink P2P)
+        // 2. Execute page copies if scheduled (across ranks over NVLink P2P: both comp and idx pools!)
         bool did_copies = false;
         for (int dr = 0; dr < W && dr < static_cast<int>(in.batches.size()); ++dr) {
             for (const auto& cp : in.batches[dr].copies) {
@@ -1029,11 +1201,19 @@ struct FprEnginePure::Impl {
                 if (sr < 0 || sr >= W || dr < 0 || dr >= W) continue;
                 cudaSetDevice(dr);
                 for (int p = 0; p < 4; ++p) {
-                    void* dst_p = static_cast<uint8_t*>(ranks[dr]->kv_pools[p].ptr) +
-                                  static_cast<size_t>(cp.dst_page) * kKvPageBytesV4;
-                    const void* src_p = static_cast<const uint8_t*>(ranks[sr]->kv_pools[p].ptr) +
-                                        static_cast<size_t>(cp.src_page) * kKvPageBytesV4;
-                    cudaMemcpyAsync(dst_p, src_p, kKvPageBytesV4, cudaMemcpyDeviceToDevice, ranks[dr]->stream);
+                    const size_t cb = comp_page_bytes_of_pool(p);
+                    void* dst_c = static_cast<uint8_t*>(ranks[dr]->comp_pools[p].ptr) +
+                                  static_cast<size_t>(cp.dst_page) * cb;
+                    const void* src_c = static_cast<const uint8_t*>(ranks[sr]->comp_pools[p].ptr) +
+                                        static_cast<size_t>(cp.src_page) * cb;
+                    cudaMemcpyAsync(dst_c, src_c, cb, cudaMemcpyDeviceToDevice, ranks[dr]->stream);
+
+                    const size_t ib = idx_page_bytes_of_pool(p);
+                    void* dst_i = static_cast<uint8_t*>(ranks[dr]->idx_pools[p].ptr) +
+                                  static_cast<size_t>(cp.dst_page) * ib;
+                    const void* src_i = static_cast<const uint8_t*>(ranks[sr]->idx_pools[p].ptr) +
+                                        static_cast<size_t>(cp.src_page) * ib;
+                    cudaMemcpyAsync(dst_i, src_i, ib, cudaMemcpyDeviceToDevice, ranks[dr]->stream);
                 }
                 did_copies = true;
             }
@@ -1274,41 +1454,68 @@ struct FprEnginePure::Impl {
         const int W = cfg.world_size;
         const int32_t WR = W * R_pad;
 
-        // 1. Upload token_ids, positions, paged/window slot mappings, and attention KV indices for this rank
+        // 1. Upload token_ids, positions, valid mask, sequence tables, paged/window slot mappings
         std::vector<int32_t> toks(R_pad, 0);
         std::vector<int64_t> pos(R_pad, 0);
-        std::vector<int64_t> pslots(R_pad, -1);
+        std::vector<uint8_t> valid(R_pad, 0);
+        std::vector<int32_t> seq_of_row(R_pad, -1);
+        std::vector<int64_t> comp_slot_cr1(R_pad, -1);
+        std::vector<int64_t> comp_slot_cr2(R_pad, -1);
+        std::vector<int64_t> ring_slots(R_pad, -1);
+        std::vector<int32_t> comp_len_cr1(R_pad, 0);
+        std::vector<int32_t> comp_len_cr2(R_pad, 0);
         std::vector<int64_t> wslots(R_pad, -1);
         std::vector<int32_t> win_idx(static_cast<size_t>(R_pad) * 128, -1);
         std::vector<int32_t> win_len(R_pad, 1);
-        std::vector<int32_t> pag_idx(static_cast<size_t>(R_pad) * 512, -1);
-        std::vector<int32_t> pag_len(R_pad, 1);
+        std::vector<int32_t> qsl;
+        std::vector<int32_t> img_route_rows;
         int32_t n_real = 0;
+        int32_t S_cur = 0;
+        int32_t max_bt_cols = 1;
+        int32_t max_comp_len_cr1 = 0;
+        int32_t max_comp_len_cr2 = 0;
+
         if (r < static_cast<int>(in.batches.size())) {
             const auto& b = in.batches[r];
             n_real = std::min<int32_t>(R_pad, static_cast<int32_t>(b.n_rows));
+            S_cur = static_cast<int32_t>(b.seqs.size());
             if (r < static_cast<int>(in.row_tokens.size())) {
                 for (int i = 0; i < n_real && i < static_cast<int>(in.row_tokens[r].size()); ++i) {
                     int32_t t = in.row_tokens[r][i];
                     toks[i] = (t >= 0 && t < vocab) ? t : 0;
+                    if (t >= kImageRouteLo && t <= kImageRouteHi) img_route_rows.push_back(i);
                 }
             }
-            for (int i = 0; i < n_real && i < static_cast<int>(b.positions.size()); ++i) {
-                pos[i] = b.positions[i];
+            for (int i = 0; i < n_real; ++i) {
+                valid[i] = 1;
+                if (i < static_cast<int>(b.positions.size())) pos[i] = b.positions[i];
+                if (i < static_cast<int>(b.paged_slot.size()) && b.paged_slot[i] >= 0) {
+                    const int64_t ps = b.paged_slot[i];
+                    comp_slot_cr1[i] = ps;
+                    comp_slot_cr2[i] = (ps / kPageTokens) * (kPageTokens / 2) + (ps % kPageTokens) / 2;
+                }
+                if (i < static_cast<int>(b.window_slot.size())) wslots[i] = b.window_slot[i];
+                comp_len_cr1[i] = static_cast<int32_t>(pos[i] + 1);
+                comp_len_cr2[i] = static_cast<int32_t>((pos[i] + 1) / 2);
+                max_comp_len_cr1 = std::max(max_comp_len_cr1, comp_len_cr1[i]);
+                max_comp_len_cr2 = std::max(max_comp_len_cr2, comp_len_cr2[i]);
             }
-            for (int i = 0; i < n_real && i < static_cast<int>(b.paged_slot.size()); ++i) {
-                pslots[i] = b.paged_slot[i];
-            }
-            for (int i = 0; i < n_real && i < static_cast<int>(b.window_slot.size()); ++i) {
-                wslots[i] = b.window_slot[i];
-            }
-            // Populate exact causal sliding-window (128) and paged KV (<=512) physical token indices per row
-            for (const auto& se : b.seqs) {
+            qsl.resize(S_cur + 1, n_real);
+            for (int32_t s = 0; s < S_cur; ++s) {
+                const auto& se = b.seqs[s];
+                qsl[s] = se.row0;
+                if (se.block_table) {
+                    max_bt_cols = std::max<int32_t>(max_bt_cols, static_cast<int32_t>(se.block_table->size()));
+                }
+                auto rit = reqs.find(se.rid);
+                const int32_t rslot = (rit != reqs.end()) ? rit->second.ring_slot : -1;
                 for (int32_t k = 0; k < se.n_rows; ++k) {
                     const int32_t row = se.row0 + k;
                     if (row < 0 || row >= R_pad) continue;
+                    seq_of_row[row] = s;
                     const int64_t p = pos[row];
-                    // Window KV indices [max(0, p - 127) .. p] (32-token window pages!)
+                    if (rslot >= 0) ring_slots[row] = static_cast<int64_t>(rslot) * 8 + (p % 8);
+                    // Sliding-window KV indices [max(0, p - 127) .. p] (32-token window pages, all 40 layers)
                     const int64_t w_lo = std::max<int64_t>(0, p - 127);
                     const int32_t w_cnt = static_cast<int32_t>(p - w_lo + 1);
                     win_len[row] = w_cnt;
@@ -1324,37 +1531,54 @@ struct FprEnginePure::Impl {
                         }
                         wdst[j] = phys;
                     }
-                    // Paged KV indices [max(0, p - 511) .. p] (dense prefix up to 512 tokens)
-                    const int64_t p_lo = std::max<int64_t>(0, p - 511);
-                    const int32_t p_cnt = static_cast<int32_t>(p - p_lo + 1);
-                    pag_len[row] = p_cnt;
-                    int32_t* pdst = pag_idx.data() + static_cast<size_t>(row) * 512;
-                    for (int32_t j = 0; j < p_cnt; ++j) {
-                        const int64_t kv_pos = p_lo + j;
-                        const int64_t blk = kv_pos / kPageTokens;
-                        const int64_t off = kv_pos % kPageTokens;
-                        int32_t phys = -1;
-                        if (se.block_table && blk >= 0 && static_cast<size_t>(blk) < se.block_table->size()) {
-                            phys = static_cast<int32_t>((*se.block_table)[static_cast<size_t>(blk)] * kPageTokens + off);
+                }
+            }
+            if (S_cur > 0) {
+                const int32_t ld_bt = std::min(kMaxBtCols, max_bt_cols);
+                std::vector<int32_t> bt_host(static_cast<size_t>(S_cur) * ld_bt, 0);
+                for (int32_t s = 0; s < S_cur; ++s) {
+                    const auto& se = b.seqs[s];
+                    if (!se.block_table) continue;
+                    const size_t nb = std::min<size_t>(se.block_table->size(), static_cast<size_t>(ld_bt));
+                    for (size_t j = 0; j < nb; ++j) bt_host[static_cast<size_t>(s) * ld_bt + j] = (*se.block_table)[j];
+                }
+                cudaMemcpyAsync(rs.bt_d.ptr, bt_host.data(), bt_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                // If any row needs long-context sparse indexer (>512), also upload per-row block table
+                if (max_comp_len_cr1 > 512 || max_comp_len_cr2 > 512) {
+                    std::vector<int32_t> bt_row_host(static_cast<size_t>(n_real) * ld_bt, 0);
+                    for (int32_t i = 0; i < n_real; ++i) {
+                        int32_t s = seq_of_row[i];
+                        if (s >= 0 && s < S_cur) {
+                            std::memcpy(bt_row_host.data() + static_cast<size_t>(i) * ld_bt,
+                                        bt_host.data() + static_cast<size_t>(s) * ld_bt,
+                                        static_cast<size_t>(ld_bt) * sizeof(int32_t));
                         }
-                        pdst[j] = phys;
                     }
+                    cudaMemcpyAsync(rs.bt_row_d.ptr, bt_row_host.data(),
+                                    bt_row_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
                 }
             }
         }
+        const int32_t ld_bt = std::min(kMaxBtCols, max_bt_cols);
         cudaMemcpyAsync(rs.token_ids_d.ptr, toks.data(), R_pad * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(rs.pos_d.ptr, pos.data(), R_pad * sizeof(int64_t), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(rs.slot_map_d.ptr, pslots.data(), R_pad * sizeof(int64_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(rs.valid_d.ptr, valid.data(), R_pad * sizeof(uint8_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(rs.seq_of_row_d.ptr, seq_of_row.data(), R_pad * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        if (!qsl.empty()) {
+            cudaMemcpyAsync(rs.qsl_d.ptr, qsl.data(), qsl.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        }
+        cudaMemcpyAsync(rs.comp_slot_cr1_d.ptr, comp_slot_cr1.data(), R_pad * sizeof(int64_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(rs.comp_slot_cr2_d.ptr, comp_slot_cr2.data(), R_pad * sizeof(int64_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(rs.ring_slot_d.ptr, ring_slots.data(), R_pad * sizeof(int64_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(rs.comp_len_cr1_d.ptr, comp_len_cr1.data(), R_pad * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(rs.comp_len_cr2_d.ptr, comp_len_cr2.data(), R_pad * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(rs.win_slot_map_d.ptr, wslots.data(), R_pad * sizeof(int64_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(rs.win_indices_d.ptr, win_idx.data(), win_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(rs.win_len_d.ptr, win_len.data(), win_len.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(rs.fmla_indices.ptr, pag_idx.data(), pag_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(rs.fmla_topk_len.ptr, pag_len.data(), pag_len.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
 
         // Prepare Engram hash & /dev/shm gather ahead of layers 1 & 14
         if (cfg.enable_engram && eg_tables[0] && eg_tables[1] && r < static_cast<int>(in.batches.size())) {
             const auto& b = in.batches[r];
-            const int32_t S_cur = static_cast<int32_t>(b.seqs.size());
             std::vector<int32_t> meta(2 + std::max(1, S_cur) * 7, -1);
             meta[0] = S_cur;
             meta[1] = n_real;
@@ -1423,7 +1647,6 @@ struct FprEnginePure::Impl {
                     std::lock_guard<std::mutex> lk(vision_mu);
                     auto vit = vision_cache.find(img.mm_hash);
                     if (vit == vision_cache.end()) continue;
-                    // Copy matching prompt positions [img.offset .. img.offset + img.length) into rs_a
                     for (int32_t k = 0; k < nrows; ++k) {
                         const int32_t row = row0 + k;
                         if (row >= R_pad) break;
@@ -1442,7 +1665,7 @@ struct FprEnginePure::Impl {
             }
         }
 
-        // Initialize layer-0 mHC state (y=0, post=0, comb=I, pre=0.25)
+        // Initialize layer-0 mHC state (y=0, post=0, comb=I, lag0=[1,0,0,0])
         cudaMemsetAsync(rs.y_buf.ptr, 0, static_cast<size_t>(R_pad) * kHidden * 2, st);
         launch_mhc_init_mix(st, static_cast<float*>(rs.post_a.ptr),
                             static_cast<float*>(rs.comb_a.ptr),
@@ -1457,28 +1680,46 @@ struct FprEnginePure::Impl {
         float* cur_pre = static_cast<float*>(rs.pre_a.ptr);
         float* nxt_pre = static_cast<float*>(rs.pre_b.ptr);
 
-        auto run_mhc_boundary = [&](const DevBuf& fnf, const DevBuf& sc, const DevBuf& bs, const DevBuf& nw) -> int {
-            if (R_pad <= 320) {
-                FprMhcfFrowArgs fr{call, rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
-                                   static_cast<const float*>(nw.ptr), kRmsEps, nxt_rs, rs.x_buf.ptr, nullptr, R_pad};
+        auto run_mhc_boundary_ex = [&](const void* in_y, const void* in_rs,
+                                       float* in_post, float* in_comb,
+                                       float* in_lag,
+                                       const DevBuf& fnf, const DevBuf& sc, const DevBuf& bs, const DevBuf& nw,
+                                       int32_t* ptok_out, void* out_rs) -> int {
+            if (R_pad <= 512) {
+                FprMhcfFrowArgs fr{call, in_y, in_rs, in_post, in_comb, in_lag,
+                                   static_cast<const float*>(nw.ptr), kRmsEps, out_rs, rs.x_buf.ptr, ptok_out, R_pad};
                 if (kernels.mhcf_frow(&fr) != FPR_OK) return FPR_E_CUDA;
-                FprMhcfFmixArgs fm{call, nxt_rs, static_cast<const float*>(fnf.ptr),
+                FprMhcfFmixArgs fm{call, out_rs, static_cast<const float*>(fnf.ptr),
                                    static_cast<float*>(rs.mhc_scratch.ptr), R_pad, 0};
                 if (kernels.mhcf_fmix(&fm) != FPR_OK) return FPR_E_CUDA;
+                FprMhcfFbMixArgs fbm{call, static_cast<float*>(rs.mhc_scratch.ptr),
+                                     static_cast<const float*>(sc.ptr), static_cast<const float*>(bs.ptr),
+                                     kRmsEps, kHcEps, kHcSinkhornIters, nxt_pre, nxt_post, nxt_comb, R_pad};
+                if (kernels.mhcf_fb_mix(&fbm) != FPR_OK) return FPR_E_CUDA;
             } else {
-                FprMhcfFaArgs fa{call, rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
-                                 static_cast<const float*>(fnf.ptr), nxt_rs,
-                                 static_cast<float*>(rs.mhc_scratch.ptr), R_pad, 0};
-                if (kernels.mhcf_fa(&fa) != FPR_OK) return FPR_E_CUDA;
-                FprMhcfFbOutArgs fbo{call, static_cast<float*>(rs.mhc_scratch.ptr),
-                                     static_cast<const float*>(nw.ptr), kRmsEps, rs.x_buf.ptr, nullptr, R_pad};
-                if (kernels.mhcf_fb_out(&fbo) != FPR_OK) return FPR_E_CUDA;
+                // Chunked path for R_pad > 512 (128-row chunks matching engine.py:2740)
+                constexpr int32_t kChunk = 128;
+                for (int32_t c0 = 0; c0 < R_pad; c0 += kChunk) {
+                    const int32_t cr = std::min(kChunk, R_pad - c0);
+                    float* part = static_cast<float*>(rs.mhc_scratch.ptr) + static_cast<size_t>(c0) * 4000;
+                    const void* y_c = static_cast<const uint8_t*>(in_y) + static_cast<size_t>(c0) * kHidden * 2;
+                    const void* r_c = static_cast<const uint8_t*>(in_rs) + static_cast<size_t>(c0) * kHcMult * kHidden * 2;
+                    void* xn_c = static_cast<uint8_t*>(out_rs) + static_cast<size_t>(c0) * kHcMult * kHidden * 2;
+                    void* x_c = static_cast<uint8_t*>(rs.x_buf.ptr) + static_cast<size_t>(c0) * kHidden * 2;
+                    int32_t* pt_c = ptok_out ? (ptok_out + c0) : nullptr;
+                    FprMhcfFaArgs fa{call, y_c, r_c, in_post + c0 * 4, in_comb + c0 * 16, in_lag + c0 * 4,
+                                     static_cast<const float*>(fnf.ptr), xn_c, part, cr, 0};
+                    if (kernels.mhcf_fa(&fa) != FPR_OK) return FPR_E_CUDA;
+                    FprMhcfFbOutArgs fbo{call, part, static_cast<const float*>(nw.ptr), kRmsEps, x_c, pt_c, cr};
+                    if (kernels.mhcf_fb_out(&fbo) != FPR_OK) return FPR_E_CUDA;
+                    FprMhcfFbMixArgs fbm{call, part, static_cast<const float*>(sc.ptr), static_cast<const float*>(bs.ptr),
+                                         kRmsEps, kHcEps, kHcSinkhornIters,
+                                         nxt_pre + c0 * 4, nxt_post + c0 * 4, nxt_comb + c0 * 16, cr};
+                    if (kernels.mhcf_fb_mix(&fbm) != FPR_OK) return FPR_E_CUDA;
+                }
             }
-            FprMhcfFbMixArgs fbm{call, static_cast<float*>(rs.mhc_scratch.ptr),
-                                 static_cast<const float*>(sc.ptr), static_cast<const float*>(bs.ptr),
-                                 kRmsEps, kHcEps, kHcSinkhornIters, nxt_pre, nxt_post, nxt_comb, R_pad};
-            if (kernels.mhcf_fb_mix(&fbm) != FPR_OK) return FPR_E_CUDA;
-            std::swap(cur_rs, nxt_rs);
+            cur_rs = out_rs;
+            nxt_rs = (cur_rs == rs.rs_a.ptr) ? rs.rs_b.ptr : rs.rs_a.ptr;
             std::swap(cur_post, nxt_post);
             std::swap(cur_comb, nxt_comb);
             std::swap(cur_pre, nxt_pre);
@@ -1489,10 +1730,8 @@ struct FprEnginePure::Impl {
         for (int L = 0; L < kNumLayers; ++L) {
             const LayerWeights& lw = rs.layers[L];
 
-            // A. Pre-Attention mHC boundary
-            if (run_mhc_boundary(lw.fa_fnf, lw.sa, lw.ba, lw.na) != FPR_OK) return FPR_E_CUDA;
-
-            // A2. Engram Injection on layers L == 1 (li=0) and L == 14 (li=1)
+            // A. Engram Injection BEFORE Pre-Attention mHC on L == 1 (li=0) and L == 14 (li=1)
+            // Exact match to engine.py:2905-2912: MODE 1 fused hc_post + injection -> identity-mode mHC boundary!
             if (cfg.enable_engram && is_engram_layer(L) && eg_tables[engram_lidx(L)]) {
                 const int li = engram_lidx(L);
                 FprEngramGatherArgs ga{};
@@ -1512,27 +1751,36 @@ struct FprEnginePure::Impl {
                 ga.unroll = 4;
                 if (kernels.engram_gather(&ga) != FPR_OK) return FPR_E_CUDA;
 
-                FprW8a16GemmArgs wg{};
-                wg.call = call;
-                wg.x = rs.eg_rows.ptr;
-                wg.ntok = R_pad;
-                wg.kx = 6144;
-                wg.x_ld = 6144;
-                wg.packed = static_cast<const uint8_t*>(rs.engram_w[li].packed.ptr);
-                wg.nchunk = 48;
-                wg.tiles = 100;
-                wg.y = rs.eg_kv.ptr;
-                wg.ldy = 25600;
-                wg.y_cols = 25600;
-                wg.rows_per_group = 0;
-                wg.kx_per_group = 0;
-                wg.splits = 1;
-                if (kernels.w8a16_gemm(&wg) != FPR_OK) return FPR_E_CUDA;
+                // w8a16.gemm takes <= 128 rows per call (mixed_cxx_engram.py:159)
+                for (int32_t r0 = 0; r0 < R_pad; r0 += 128) {
+                    const int32_t rc = std::min(128, R_pad - r0);
+                    FprW8a16GemmArgs wg{};
+                    wg.call = call;
+                    wg.x = static_cast<const uint8_t*>(rs.eg_rows.ptr) + static_cast<size_t>(r0) * 6144 * 2;
+                    wg.ntok = rc;
+                    wg.kx = 6144;
+                    wg.x_ld = 6144;
+                    wg.packed = static_cast<const uint8_t*>(rs.engram_w[li].packed.ptr);
+                    wg.nchunk = 48;
+                    wg.tiles = 100;
+                    wg.y = static_cast<uint8_t*>(rs.eg_kv.ptr) + static_cast<size_t>(r0) * 25600 * 2;
+                    wg.ldy = 25600;
+                    wg.y_cols = 25600;
+                    wg.rows_per_group = 0;
+                    wg.kx_per_group = 0;
+                    wg.splits = 1;
+                    if (kernels.w8a16_gemm(&wg) != FPR_OK) return FPR_E_CUDA;
+                }
 
+                // MODE 1 (x_in == nullptr): nxt_rs = hc_post(y_buf, cur_rs, cur_post, cur_comb) + engram_inject
                 FprEngramInjectArgs ia{};
                 ia.c = call;
                 ia.T = R_pad;
-                ia.x_in = cur_rs;
+                ia.x_in = nullptr;
+                ia.y = rs.y_buf.ptr;
+                ia.rs = cur_rs;
+                ia.post = cur_post;
+                ia.comb = cur_comb;
                 ia.kv = rs.eg_kv.ptr;
                 ia.kv_stride = 25600;
                 ia.qw = rs.engram_w[li].q.ptr;
@@ -1540,18 +1788,37 @@ struct FprEnginePure::Impl {
                 ia.keep = static_cast<const uint8_t*>(rs.eg_keep.ptr);
                 ia.eps = kRmsEps;
                 ia.clampv = 1e-6;
-                ia.out = cur_rs;
+                ia.out = nxt_rs;
                 if (kernels.engram_inject(&ia) != FPR_OK) return FPR_E_CUDA;
+
+                // Identity-mode Pre-Attention mHC boundary on (zero_y, nxt_rs, zero_post, eye_comb, lag=cur_pre)
+                if (run_mhc_boundary_ex(rs.zero_y.ptr, nxt_rs,
+                                        static_cast<float*>(rs.zero_post.ptr),
+                                        static_cast<float*>(rs.eye_comb.ptr),
+                                        cur_pre, lw.fa_fnf, lw.sa, lw.ba, lw.na, nullptr, cur_rs) != FPR_OK) {
+                    return FPR_E_CUDA;
+                }
+            } else {
+                // Standard Pre-Attention mHC boundary
+                if (run_mhc_boundary_ex(rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
+                                        lw.fa_fnf, lw.sa, lw.ba, lw.na, nullptr, nxt_rs) != FPR_OK) {
+                    return FPR_E_CUDA;
+                }
             }
 
             // B. MLA Attention
+            // Exact RoPE table per compress ratio: ratio 0 -> cos_sin_c0 (theta=10000), 1 -> c1, 2 -> c2
+            const int ratio = kCompressRatio[L];
+            const float* cs_ptr = (ratio == 0) ? static_cast<const float*>(rs.cos_sin_c0.ptr)
+                                : (ratio == 2) ? static_cast<const float*>(rs.cos_sin_c2.ptr)
+                                               : static_cast<const float*>(rs.cos_sin_c1.ptr);
+
             // qkv_a[R_pad, 1792] = x_buf[R_pad, 5120] @ wqkv_a[1792, 5120]^T
             if (!rs.lt.gemm_bf16_tn(st, R_pad, kQLora + kKvLora, kHidden,
                                     rs.x_buf.ptr, kHidden, lw.wqkv_a.ptr, kHidden,
                                     rs.qkv_a.ptr, kQLora + kKvLora)) {
                 return FPR_E_CUDA;
             }
-            const void* cs_ptr = (kCompressRatio[L] == 2) ? rs.cos_sin_c2.ptr : rs.cos_sin_c1.ptr;
             // Fused RMSNorm(q_a) + RMSNorm(kv_a) + RoPE(kv_a[:, 448:512])
             {
                 FprAttnDenseNormRope2Args a{};
@@ -1571,43 +1838,190 @@ struct FprEnginePure::Impl {
                 a.rows = R_pad;
                 a.eps = kRmsEps;
                 a.pos = static_cast<const int64_t*>(rs.pos_d.ptr);
-                a.cos_sin = static_cast<const float*>(cs_ptr);
+                a.cos_sin = cs_ptr;
                 if (kernels.attn_norm_rope2(&a) != FPR_OK) return FPR_E_CUDA;
             }
+
+            // B2. Compressor (KV-source layers 2, 8, 14, 20) + DSA Sparse Indexer (layers 2, 8, 14, 20, 24, 28, 32, 36)
+            const int kv_pool = kv_pool_of_layer(L);
+            if (is_kv_source_layer(L) && n_real > 0) {
+                const int32_t rpp = kPageTokens / ratio;
+                const int64_t cstride = comp_page_bytes_of_pool(kv_pool);
+                const int64_t istride = idx_page_bytes_of_pool(kv_pool);
+                const int64_t* cslot_d = (ratio == 2) ? static_cast<const int64_t*>(rs.comp_slot_cr2_d.ptr)
+                                                      : static_cast<const int64_t*>(rs.comp_slot_cr1_d.ptr);
+                const int64_t* sslot_d = (ratio == 2) ? static_cast<const int64_t*>(rs.ring_slot_d.ptr)
+                                                      : static_cast<const int64_t*>(rs.comp_slot_cr1_d.ptr);
+                float* ring_d = (ratio == 2) ? static_cast<float*>(rs.comp_rings[kv_pool].ptr) : nullptr;
+
+                // 1. kv_score_f32 [n_real, 512 * ratio] = x_buf @ comp_w^T
+                if (!rs.lt.gemm_bf16_tn_f32out(st, n_real, 512 * ratio, kHidden,
+                                               rs.x_buf.ptr, kHidden, lw.comp_w.ptr, kHidden,
+                                               static_cast<float*>(rs.comp_score_f32.ptr), 512 * ratio)) {
+                    return FPR_E_CUDA;
+                }
+                // 2. fused_save_compress_norm -> comp_latent [n_real, 512] bf16
+                if (launch_compress_norm(st, static_cast<const float*>(rs.comp_score_f32.ptr),
+                                         static_cast<const int64_t*>(rs.pos_d.ptr),
+                                         ring_d, sslot_d,
+                                         static_cast<const int32_t*>(rs.qsl_d.ptr),
+                                         static_cast<const int32_t*>(rs.seq_of_row_d.ptr),
+                                         lw.comp_norm.ptr, rs.comp_latent.ptr,
+                                         n_real, S_cur, 8, ratio, kRmsEps) != cudaSuccess) {
+                    return FPR_E_CUDA;
+                }
+                // 3. rope_quant_insert_v4 -> comp_pools[kv_pool] (584-B V4 record)
+                if (launch_rope_quant_insert_v4(st, rs.comp_latent.ptr,
+                                                static_cast<const int64_t*>(rs.pos_d.ptr),
+                                                cs_ptr,
+                                                static_cast<uint8_t*>(rs.comp_pools[kv_pool].ptr),
+                                                cslot_d, n_real, cstride, rpp, ratio) != cudaSuccess) {
+                    return FPR_E_CUDA;
+                }
+                // 4. k_pre [n_real, 128] = comp_latent @ idx_wk^T -> indexer_k_norm_rope_store -> idx_pools[kv_pool]
+                if (!rs.lt.gemm_bf16_tn(st, n_real, 128, 512,
+                                        rs.comp_latent.ptr, 512, lw.idx_wk.ptr, 512,
+                                        rs.idx_k_pre.ptr, 128)) {
+                    return FPR_E_CUDA;
+                }
+                if (launch_indexer_k_norm_rope_store(st, rs.idx_k_pre.ptr,
+                                                     static_cast<const int64_t*>(rs.pos_d.ptr),
+                                                     cs_ptr, lw.idx_k_norm.ptr,
+                                                     static_cast<uint8_t*>(rs.idx_pools[kv_pool].ptr),
+                                                     cslot_d, n_real, istride, rpp, ratio, kRmsEps) != cudaSuccess) {
+                    return FPR_E_CUDA;
+                }
+            }
+
+            if (is_index_layer(L)) {
+                const int32_t rpp = kPageTokens / ratio;
+                const int32_t max_clen = (ratio == 2) ? max_comp_len_cr2 : max_comp_len_cr1;
+                const int32_t* clen_d = (ratio == 2) ? static_cast<const int32_t*>(rs.comp_len_cr2_d.ptr)
+                                                     : static_cast<const int32_t*>(rs.comp_len_cr1_d.ptr);
+                if (max_clen <= 512) {
+                    // Exact fast path: all compressed tokens [0 .. comp_len) fit inside top-512
+                    if (launch_local_to_global_topk(st, nullptr,
+                                                    static_cast<const int32_t*>(rs.bt_d.ptr), ld_bt,
+                                                    static_cast<const int32_t*>(rs.seq_of_row_d.ptr),
+                                                    clen_d,
+                                                    static_cast<int32_t*>(rs.fmla_indices.ptr),
+                                                    static_cast<int32_t*>(rs.fmla_topk_len.ptr),
+                                                    R_pad, 512, rpp) != cudaSuccess) {
+                        return FPR_E_CUDA;
+                    }
+                } else {
+                    // Long-context (>512) exact DSA sparse indexer using M3 libfpr_k_idx2f_fcand8 + idx2f_topk
+                    if (!rs.lt.gemm_bf16_tn(st, n_real, 32, kHidden,
+                                            rs.x_buf.ptr, kHidden, lw.idx_wp.ptr, kHidden,
+                                            rs.idx_w_bf16.ptr, 32) ||
+                        !rs.lt.gemm_bf16_tn(st, n_real, 4096, kQLora,
+                                            rs.q_normed.ptr, kQLora, lw.idx_wq_b.ptr, kQLora,
+                                            rs.idx_q_bf16.ptr, 4096)) {
+                        return FPR_E_CUDA;
+                    }
+                    const float sm_s = 1.0f / std::sqrt(128.0f);
+                    const float hd_s = 1.0f / std::sqrt(32.0f);
+                    if (launch_indexer_q_rope_quant(st, static_cast<const int64_t*>(rs.pos_d.ptr),
+                                                    rs.idx_q_bf16.ptr, cs_ptr, rs.idx_w_bf16.ptr,
+                                                    rs.idx_q_fp8.ptr, static_cast<float*>(rs.idx_w_out.ptr),
+                                                    n_real, sm_s, hd_s) != cudaSuccess) {
+                        return FPR_E_CUDA;
+                    }
+                    const int64_t ld_out = ((max_clen + 7) / 8) * 8;
+                    const int64_t nblocks = ld_out / 8;
+                    const int64_t max_rows_chunk = std::max<int64_t>(
+                        1, std::min<int64_t>(128, static_cast<int64_t>(rs.idx_logits_f32.bytes / (ld_out * sizeof(float)))));
+                    const int64_t istride = idx_page_bytes_of_pool(kv_pool);
+                    for (int32_t row0 = 0; row0 < n_real; row0 += static_cast<int32_t>(max_rows_chunk)) {
+                        const int32_t rc = std::min<int32_t>(static_cast<int32_t>(max_rows_chunk), n_real - row0);
+                        FprIdx2fFcand8LogitsDenseArgs da{};
+                        da.call = call;
+                        da.q = static_cast<const uint8_t*>(rs.idx_q_fp8.ptr) + static_cast<size_t>(row0) * 32 * 128;
+                        da.b = rc;
+                        da.next_n = 1;
+                        da.kv = static_cast<const uint8_t*>(rs.idx_pools[kv_pool].ptr);
+                        da.num_pages = kv_pages;
+                        da.page_stride = istride;
+                        da.page_tok = rpp;
+                        da.weights = static_cast<const float*>(rs.idx_w_out.ptr) + static_cast<size_t>(row0) * 32;
+                        da.ctx = clen_d + row0;
+                        da.block_table = static_cast<const int32_t*>(rs.bt_row_d.ptr) + static_cast<size_t>(row0) * ld_bt;
+                        da.ld_bt = ld_bt;
+                        da.bt_cols = ld_bt;
+                        da.out = static_cast<float*>(rs.idx_logits_f32.ptr);
+                        da.ld_out = ld_out;
+                        if (kernels.idx_f8_logits_dense(&da) != FPR_OK) return FPR_E_CUDA;
+
+                        FprIdx2fTopkBlockMaxArgs bma{};
+                        bma.call = call;
+                        bma.logits = static_cast<const float*>(rs.idx_logits_f32.ptr);
+                        bma.ld_logits = ld_out;
+                        bma.lens = clen_d + row0;
+                        bma.rows = rc;
+                        bma.out = static_cast<float*>(rs.idx_bmax_f32.ptr);
+                        bma.ld_out = nblocks;
+                        bma.max_len = max_clen;
+                        if (kernels.idx_topk_block_max(&bma) != FPR_OK) return FPR_E_CUDA;
+
+                        FprIdx2fTopkTopkArgs tka{};
+                        tka.call = call;
+                        tka.logits = static_cast<const float*>(rs.idx_logits_f32.ptr);
+                        tka.ld_logits = ld_out;
+                        tka.lens = clen_d + row0;
+                        tka.bmax = static_cast<const float*>(rs.idx_bmax_f32.ptr);
+                        tka.ld_bmax = nblocks;
+                        tka.nblocks = nblocks;
+                        tka.out = static_cast<int32_t*>(rs.idx_local_topk.ptr) + static_cast<size_t>(row0) * 512;
+                        tka.ld_out = 512;
+                        tka.cblk = nullptr;
+                        tka.ld_cblk = 0;
+                        tka.k = 512;
+                        tka.slow = static_cast<int32_t*>(rs.idx_slow_cnt.ptr);
+                        tka.stop = 0;
+                        tka.rows = rc;
+                        if (kernels.idx_topk_topk(&tka) != FPR_OK) return FPR_E_CUDA;
+                    }
+                    if (launch_local_to_global_topk(st, static_cast<const int32_t*>(rs.idx_local_topk.ptr),
+                                                    static_cast<const int32_t*>(rs.bt_d.ptr), ld_bt,
+                                                    static_cast<const int32_t*>(rs.seq_of_row_d.ptr),
+                                                    clen_d,
+                                                    static_cast<int32_t*>(rs.fmla_indices.ptr),
+                                                    static_cast<int32_t*>(rs.fmla_topk_len.ptr),
+                                                    R_pad, 512, rpp) != cudaSuccess) {
+                        return FPR_E_CUDA;
+                    }
+                }
+            }
+
             // q_buf[R_pad, 64*512] = q_normed[R_pad, 1280] @ wq_b[32768, 1280]^T
             if (!rs.lt.gemm_bf16_tn(st, R_pad, kNumHeads * kHeadDim, kQLora,
                                     rs.q_normed.ptr, kQLora, lw.wq_b.ptr, kQLora,
                                     rs.q_buf.ptr, kNumHeads * kHeadDim)) {
                 return FPR_E_CUDA;
             }
-            // RoPE(q) + KV cache insert into window or compressed V4 FP8 paged pool
-            const int kv_pool = kv_pool_of_layer(L);
-            uint8_t* kv_base = (kv_pool < 0)
-                                   ? static_cast<uint8_t*>(rs.win_pools[L].ptr)
-                                   : static_cast<uint8_t*>(rs.kv_pools[kv_pool].ptr);
-            const int32_t do_insert = (kv_pool < 0 || is_kv_source_layer(L)) ? 1 : 0;
+            // RoPE(q) + sliding-window KV cache insert into win_pools[L] (ALL 40 layers, block=32, shift=5, stride=19,008 B)
             {
                 FprAttnDenseRopeQInsertArgs a{};
                 a.call = call;
                 a.q = rs.q_buf.ptr;
                 a.kv = rs.kv_normed.ptr;
                 a.pos = static_cast<const int64_t*>(rs.pos_d.ptr);
-                a.cos_sin = static_cast<const float*>(cs_ptr);
-                a.slot_mapping = static_cast<const int64_t*>((kv_pool < 0) ? rs.win_slot_map_d.ptr : rs.slot_map_d.ptr);
-                a.cache = kv_base;
-                a.page_stride = (kv_pool < 0) ? kWinPageBytesV4 : kKvPageBytesV4;
-                a.shift = (kv_pool < 0) ? 5 : 6;  // log2(32) for window, log2(64) for paged
+                a.cos_sin = cs_ptr;
+                a.slot_mapping = static_cast<const int64_t*>(rs.win_slot_map_d.ptr);
+                a.cache = static_cast<uint8_t*>(rs.win_pools[L].ptr);
+                a.page_stride = kWinLayerPageBytes;
+                a.shift = 5;  // log2(32) sliding-window page size
                 a.t = R_pad;
                 a.nh = kNumHeads;
-                a.do_insert = do_insert;
+                a.do_insert = 1;
                 if (kernels.attn_rope_q_insert(&a) != FPR_OK) return FPR_E_CUDA;
             }
 
-            // FlashMLA Sparse Decode over paged V4 FP8 KV cache (using libfpr_flashmla_pure.so)
+            // FlashMLA Sparse Decode:
+            //   Primary cache:  win_pools[L] (sliding window 128, block=32, stride=19,008 B) on ALL 40 layers
+            //   Extra cache:    comp_pools[kv_pool] (compressed top-512) on layers 2..39!
             {
-                const bool is_win = (kv_pool < 0);
-                const int32_t n_blocks = static_cast<int32_t>(is_win ? win_pages : kv_pages);
-                const int32_t topk_val = is_win ? 128 : 512;
+                const bool has_comp = (kv_pool >= 0);
                 const int32_t n_parts = fpr_flashmla_sm90_num_sm_parts(132, 1, kNumHeads);
                 FprFlashMlaSparseDecodeArgs fa{};
                 fa.call = call;
@@ -1617,23 +2031,35 @@ struct FprEnginePure::Impl {
                 fa.d_qk = kHeadDim;
                 fa.d_v = kHeadDim;
                 fa.kv_format = FPR_FMLA_FMT_V4;
-                fa.num_blocks = n_blocks;
-                fa.page_block_size = is_win ? kWinPageTokens : kPageTokens;
-                fa.topk = topk_val;
+                fa.num_blocks = static_cast<int32_t>(win_pages);
+                fa.page_block_size = kWinPageTokens;
+                fa.topk = 128;
                 fa.num_sms = 132;
                 fa.sm_scale = kSmScale;
                 fa.q = rs.q_buf.ptr;
-                fa.kv = kv_base;
-                fa.indices = static_cast<const int32_t*>(is_win ? rs.win_indices_d.ptr : rs.fmla_indices.ptr);
-                fa.topk_length = static_cast<const int32_t*>(is_win ? rs.win_len_d.ptr : rs.fmla_topk_len.ptr);
+                fa.kv = rs.win_pools[L].ptr;
+                fa.indices = static_cast<const int32_t*>(rs.win_indices_d.ptr);
+                fa.topk_length = static_cast<const int32_t*>(rs.win_len_d.ptr);
                 fa.attn_sink = static_cast<const float*>(lw.sink.ptr);
                 fa.stride_q_b = kNumHeads * kHeadDim;
                 fa.stride_q_s_q = kNumHeads * kHeadDim;
                 fa.stride_q_h_q = kHeadDim;
-                fa.stride_kv_block = is_win ? kWinPageBytesV4 : kKvPageBytesV4;
+                fa.stride_kv_block = kWinLayerPageBytes;
                 fa.stride_kv_row = kKvBytesPerTokV4;
-                fa.stride_indices_b = topk_val;
-                fa.stride_indices_s_q = topk_val;
+                fa.stride_indices_b = 128;
+                fa.stride_indices_s_q = 128;
+                if (has_comp) {
+                    fa.extra_num_blocks = static_cast<int32_t>(kv_pages);
+                    fa.extra_page_block_size = kPageTokens / ratio;
+                    fa.extra_topk = 512;
+                    fa.extra_kv = rs.comp_pools[kv_pool].ptr;
+                    fa.extra_indices = static_cast<const int32_t*>(rs.fmla_indices.ptr);
+                    fa.extra_topk_length = static_cast<const int32_t*>(rs.fmla_topk_len.ptr);
+                    fa.stride_extra_kv_block = comp_page_bytes_of_pool(kv_pool);
+                    fa.stride_extra_kv_row = kKvBytesPerTokV4;
+                    fa.stride_extra_indices_b = 512;
+                    fa.stride_extra_indices_s_q = 512;
+                }
                 fa.out = rs.o_buf.ptr;
                 fa.stride_o_b = kNumHeads * kHeadDim;
                 fa.stride_o_s_q = kNumHeads * kHeadDim;
@@ -1651,7 +2077,7 @@ struct FprEnginePure::Impl {
             // Inverse RoPE on o[:, :, 448:512]
             {
                 FprAttnDenseInvRopeArgs a{call, rs.o_buf.ptr, static_cast<const int64_t*>(rs.pos_d.ptr),
-                                          static_cast<const float*>(cs_ptr), R_pad, kNumHeads};
+                                          cs_ptr, R_pad, kNumHeads};
                 if (kernels.attn_inv_rope(&a) != FPR_OK) return FPR_E_CUDA;
             }
 
@@ -1670,18 +2096,43 @@ struct FprEnginePure::Impl {
                 return FPR_E_CUDA;
             }
 
-            // C. Pre-FFN mHC boundary
-            if (run_mhc_boundary(lw.ff_fnf, lw.sf, lw.bf, lw.nf) != FPR_OK) return FPR_E_CUDA;
+            // C. Pre-FFN mHC boundary (produces ptok_d prescale exponents for MoE FP4 quantization!)
+            if (run_mhc_boundary_ex(rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
+                                    lw.ff_fnf, lw.sf, lw.bf, lw.nf,
+                                    static_cast<int32_t*>(rs.ptok_d.ptr), nxt_rs) != FPR_OK) {
+                return FPR_E_CUDA;
+            }
 
-            // D. MoE Router + NVLink P2P All-Gather + Shared Expert + TP4 W4A8 Routed MoE + Reduce-Scatter
+            // D. MoE Router (exact moe_raw.cu k_router_top with ptok_d + valid_d + multimodal bias_vl!)
             if (!rs.lt.gemm_bf16_tn_f32out(st, R_pad, kNumExperts, kHidden,
                                            rs.x_buf.ptr, kHidden, lw.gate_w.ptr, kHidden,
                                            static_cast<float*>(rs.gate_logits.ptr), kNumExperts)) {
                 return FPR_E_CUDA;
             }
-            launch_router_top6(st, static_cast<const float*>(rs.gate_logits.ptr),
-                               static_cast<const float*>(lw.gate_b.ptr),
-                               static_cast<uint8_t*>(rs.route_row.ptr), R_pad, kRouteScale);
+            if (launch_router_top6(st, static_cast<const float*>(rs.gate_logits.ptr),
+                                   static_cast<const float*>(lw.gate_b.ptr),
+                                   static_cast<uint8_t*>(rs.route_row.ptr),
+                                   R_pad, kRouteScale,
+                                   static_cast<const int32_t*>(rs.ptok_d.ptr),
+                                   static_cast<const uint8_t*>(rs.valid_d.ptr)) != cudaSuccess) {
+                return FPR_E_CUDA;
+            }
+            // Multimodal image tokens (129264..129268) route with bias_vl (exact match to engine.py:2842)
+            if (!img_route_rows.empty() && lw.bias_vl.ptr) {
+                if (launch_router_top6(st, static_cast<const float*>(rs.gate_logits.ptr),
+                                       static_cast<const float*>(lw.bias_vl.ptr),
+                                       static_cast<uint8_t*>(rs.route_row_vl.ptr),
+                                       R_pad, kRouteScale,
+                                       static_cast<const int32_t*>(rs.ptok_d.ptr),
+                                       static_cast<const uint8_t*>(rs.valid_d.ptr)) != cudaSuccess) {
+                    return FPR_E_CUDA;
+                }
+                for (int32_t row : img_route_rows) {
+                    cudaMemcpyAsync(static_cast<uint8_t*>(rs.route_row.ptr) + static_cast<size_t>(row) * 64,
+                                    static_cast<const uint8_t*>(rs.route_row_vl.ptr) + static_cast<size_t>(row) * 64,
+                                    64, cudaMemcpyDeviceToDevice, st);
+                }
+            }
 
             // NVLink All-Gather (x_buf + 64-byte route_row) across all 4 GPUs
             const int32_t ag_ncta = 8;
@@ -1708,13 +2159,16 @@ struct FprEnginePure::Impl {
                 if (kernels.comm_wait(&wt) != FPR_OK) return FPR_E_CUDA;
             }
 
-            // TP4 Shared Expert: sh_out[WR, 5120] = swiglu(ag_x @ sw13^T) @ sw2^T
+            // TP4 Shared Expert: sh_out[WR, 5120] = moe_v4.swiglu(ag_x @ sw13^T) @ sw2^T
             if (!rs.lt.gemm_bf16_tn(st, WR, 2 * kSharedInterLocal, kHidden,
                                     rs.ag_x.ptr, kHidden, lw.sw13.ptr, kHidden,
                                     rs.sh_gu.ptr, 2 * kSharedInterLocal)) {
                 return FPR_E_CUDA;
             }
-            launch_swiglu_bf16(st, rs.sh_gu.ptr, rs.sh_h.ptr, WR, kSharedInterLocal, kSwigluLimit);
+            {
+                MoeV4SwigluArgs swa{call, rs.sh_gu.ptr, rs.sh_h.ptr, WR, kSharedInterLocal};
+                if (kernels.moe_v4_swiglu(&swa) != FPR_OK) return FPR_E_CUDA;
+            }
             if (!rs.lt.gemm_bf16_tn(st, WR, kHidden, kSharedInterLocal,
                                     rs.sh_h.ptr, kSharedInterLocal, lw.sw2.ptr, kSharedInterLocal,
                                     rs.sh_out.ptr, kHidden)) {
@@ -1803,10 +2257,25 @@ struct FprEnginePure::Impl {
         }
 
         // 4. Final mHC fold + final RMSNorm (norm.weight) -> rs.x_buf[R_pad, 5120]
-        {
+        if (R_pad <= 512) {
             FprMhcfFrowArgs fr{call, rs.y_buf.ptr, cur_rs, cur_post, cur_comb, cur_pre,
                                static_cast<const float*>(rs.norm_w.ptr), kRmsEps, nxt_rs, rs.x_buf.ptr, nullptr, R_pad};
             if (kernels.mhcf_frow(&fr) != FPR_OK) return FPR_E_CUDA;
+        } else {
+            // Chunked mhc.k1a_x + mhc.k1b_out for R_pad > 512 (exact match to engine.py:3929)
+            constexpr int32_t kChunk = 128;
+            for (int32_t c0 = 0; c0 < R_pad; c0 += kChunk) {
+                const int32_t cr = std::min(kChunk, R_pad - c0);
+                const void* y_c = static_cast<const uint8_t*>(rs.y_buf.ptr) + static_cast<size_t>(c0) * kHidden * 2;
+                const void* r_c = static_cast<const uint8_t*>(cur_rs) + static_cast<size_t>(c0) * kHcMult * kHidden * 2;
+                void* xn_c = static_cast<uint8_t*>(nxt_rs) + static_cast<size_t>(c0) * kHcMult * kHidden * 2;
+                void* x_c = static_cast<uint8_t*>(rs.x_buf.ptr) + static_cast<size_t>(c0) * kHidden * 2;
+                FprMhcK1aXArgs k1a{call, y_c, r_c, cur_post + c0 * 4, cur_comb + c0 * 16, xn_c, cr};
+                if (kernels.mhc_k1a_x(&k1a) != FPR_OK) return FPR_E_CUDA;
+                FprMhcK1bOutArgs k1b{call, xn_c, cur_pre + c0 * 4, static_cast<const float*>(rs.norm_w.ptr),
+                                     kRmsEps, x_c, nullptr, cr};
+                if (kernels.mhc_k1b_out(&k1b) != FPR_OK) return FPR_E_CUDA;
+            }
         }
         cudaStreamSynchronize(st);
         return FPR_OK;
