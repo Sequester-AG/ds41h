@@ -6,6 +6,7 @@
 //   (sync: draft validation), the output thread's engine_index + MsgpackEncoder framing.
 // The device side is IWorker (dispatch at sample time with the tables built at schedule time, as PhysExecutor's
 // snapshot); merge_results turns its per-rank StepResults into the ModelRunnerOutput the lifecycle consumes.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -136,13 +137,8 @@ class Core final : public ICore {
   bool step_once() override {          // InprocClient.get_output: drain inputs, step_fn, post_step
     {
       std::unique_lock<std::mutex> l(imu_);
-      while (!inq_.empty()) {
-        InMsg m = std::move(inq_.front());
-        inq_.pop_front();
-        l.unlock();
-        handle(m);
-        l.lock();
-      }
+      if (!has_work_()) last_decode_ = false;
+      drain_ready_inputs(l);
     }
     return cfg_.lifecycle.async_mode ? step_batch_queue() : step_sync();
   }
@@ -171,6 +167,7 @@ class Core final : public ICore {
     {
       std::lock_guard<std::mutex> g(imu_);
       inq_.push_back(std::move(m));
+      if (ingress_fair_ && inq_.back().type != v1::ADD) control_prefix_ = inq_.size();
     }
     icv_.notify_one();
   }
@@ -242,6 +239,7 @@ class Core final : public ICore {
 
   void process_input_queue() {
     std::unique_lock<std::mutex> l(imu_);
+    if (!has_work_()) last_decode_ = false;
     while (!has_work_() && run_) {
       if (inq_.empty()) {
         std::lock_guard<std::mutex> g(amu_);
@@ -251,13 +249,37 @@ class Core final : public ICore {
       if (!run_) return;
       InMsg m = std::move(inq_.front());
       inq_.pop_front();
+      if (control_prefix_) --control_prefix_;
       l.unlock();
       handle(m);
       l.lock();
     }
+    drain_ready_inputs(l);
+  }
+
+  // Yield between whole FIFO ADDs, only following a step that actually scheduled decode.
+  // Never wait for more inputs or split a prompt. Already queued controls are not held behind a yield.
+  void drain_ready_inputs(std::unique_lock<std::mutex>& l) {
+    constexpr size_t budget = 128 * 1024;  // newly presented input tokens per pass, not GPU KV or a timer
+    size_t left = budget;
+    bool added = false;
+    deferred_inputs_ = false;
     while (!inq_.empty()) {
+      if (ingress_fair_ && last_decode_ && paused_ == core::Lifecycle::Pause::UNPAUSED) {
+        const auto& head = inq_.front();
+        if (head.type == v1::ADD) {
+          const size_t n = std::max<size_t>(1, head.add.prompt_token_ids.size());
+          if (added && n > left && !control_prefix_) {
+            deferred_inputs_ = true;
+            return;
+          }
+          left -= std::min(n, left);
+          added = true;
+        }
+      }
       InMsg m = std::move(inq_.front());
       inq_.pop_front();
+      if (control_prefix_) --control_prefix_;
       l.unlock();
       handle(m);
       l.lock();
@@ -376,6 +398,10 @@ class Core final : public ICore {
   void sched(Pending* p) {
     double m = clk(cfg_.clocks.sched);
     p->so = lc_.schedule(m, clk_wall());
+    if (ingress_fair_) {
+      last_decode_ = p->so.has_plan && std::any_of(p->so.plan.work.begin(), p->so.plan.work.end(),
+                                    [](const SeqWork& w) { return w.kind == "decode"; });
+    }
     p->so_id = ++so_seq_;
     if (cfg_.hooks.on_call) cfg_.hooks.on_call("schedule", p->so, nullptr, nullptr);
   }
@@ -497,7 +523,7 @@ class Core final : public ICore {
         if (!run_) break;
       }
       bool executed = cfg_.lifecycle.async_mode ? step_batch_queue() : step_sync();
-      work_ = has_work_();
+      work_ = has_work_() || deferred_inputs_;
       if (!executed && lc_.has_requests()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
@@ -516,6 +542,12 @@ class Core final : public ICore {
   mutable std::mutex imu_;
   std::mutex amu_, omu_;
   std::condition_variable icv_, ocv_;
+  const bool ingress_fair_ = [] {
+    const char* v = std::getenv("HERZ_INGRESS_FAIR");
+    return v && std::strcmp(v, "1") == 0;
+  }();
+  bool last_decode_ = false, deferred_inputs_ = false;  // core thread only
+  size_t control_prefix_ = 0;  // protected by imu_: FIFO length through last pending control
   std::deque<InMsg> inq_;
   std::vector<Rid> aborts_;
   std::deque<WireOut> outq_;
