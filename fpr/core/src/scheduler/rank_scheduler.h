@@ -20,6 +20,10 @@ namespace fpr {
 using OptD = std::optional<double>;
 
 struct SReq {                         // serve/scheduler.py Request (rid / prompt / output / state fields, same names)
+  // Admission-only hint. Never transfers pages or skips a real KV lookup.
+  std::weak_ptr<SReq> prefix_producer;
+  int64_t prefix_goal = 0, prefix_published = 0;
+  double prefix_deadline = 0;
   Rid rid;
   int64_t prompt_len = 0, max_new_tokens = 0;
   double arrival = 0.0;
@@ -164,6 +168,7 @@ class RankScheduler : public IScheduler {
   void dyn_k_select(StepPlan& plan);
 
  private:
+  bool prefix_singleflight_ = false;
   std::string error_;
   int R() const { return (int)g.n_ranks; }
   int64_t k1() const { return g.rows_per_decode_seq(); }

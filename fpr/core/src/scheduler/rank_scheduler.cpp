@@ -91,6 +91,7 @@ RankScheduler::RankScheduler(const Geometry& g_, const CostParams& cost_, const 
     else if (p.kind == "window") window_bpp_ = p.bytes_per_page;
     else if (p.kind == "state") state_bpp_ = p.bytes_per_page;
   }
+  prefix_singleflight_ = env_on("HERZ_PREFIX_SINGLEFLIGHT", false);
   const char* c1k = std::getenv("FPR_C1_KMAX");
   int64_t c1_kmax = (c1k && *c1k) ? std::atoll(c1k) : 0;
   c1_n = (c1_kmax > g.spec_k) ? (c1_kmax + 1) : 0;
@@ -767,13 +768,50 @@ void RankScheduler::admit(double now, StepPlan& plan, int64_t& budget) {
   int64_t n_admit = 0;
   std::vector<int64_t> B = buckets_(), rows;       // bucket_aware: seat rows, kept up to date per admission
   if (!B.empty()) rows = seat_rows_();
-  while (!waiting.empty() && n_admit < cfg.max_waiting_admit_per_step) {
+  size_t skip = 0;
+  while (skip < waiting.size() && n_admit < cfg.max_waiting_admit_per_step) {
     if ((int64_t)running_.size() >= g.max_seqs) return;
-    ReqP qp = waiting.front();
+    ReqP qp = waiting[skip];
     SReq& q = *qp;
+    if (prefix_singleflight_ && skip < 32 && q.prefix_goal) {
+      auto leader = q.prefix_producer.lock();
+      if (now < q.prefix_deadline && leader && leader->in_running &&
+          leader->n_preempt == 0 && leader->prefix_published < q.prefix_goal &&
+          (leader->phase == Phase::PREFILL || leader->first_pending)) {
+        ++skip;
+        continue;
+      }
+    }
     q.prefill_end = q.num_tokens();
     std::vector<Hash> hashes = block_hashes(q, q.prefill_end);
     std::vector<int64_t> hits = kv_->lookup(hashes);
+    // Keyed text only. Compare chained block hashes, never RIDs, raw text or bare token IDs.
+    // 4096 *new shared* tokens minimum; skip only the follower, preserve queue order.
+    if (prefix_singleflight_ && skip < 32 && !q.prefix_goal && !q.n_preempt && !q.score && !q.forced &&
+        q.images.empty() && !hits.empty() && g.page_tokens == 64) {
+      const auto hit = *std::max_element(hits.begin(), hits.end());
+      const int64_t eligible = std::min<int64_t>({(q.prompt_len - 1) / 64,
+                                                  (int64_t)hashes.size(), q.ph_min});
+      const int64_t first = hit + 64;  // 64 full pages = 4096 tokens
+      if (first <= eligible) for (const ReqP& lead : running_) {
+        if (lead->phase != Phase::PREFILL || lead->n_preempt || lead->score || lead->forced ||
+            !lead->images.empty() || lead->priority != q.priority) continue;
+        int64_t hi = std::min<int64_t>({eligible, lead->prompt_len / 64,
+                                        (int64_t)lead->keys.size(), lead->ph_min});
+        if (hi < first || lead->keys[first-1] != hashes[first-1]) continue;
+        int64_t lo = first;
+        while (lo < hi) {
+          const int64_t mid = lo + (hi - lo + 1) / 2;
+          if (lead->keys[mid-1] == hashes[mid-1]) lo = mid; else hi = mid-1;
+        }
+        q.prefix_goal = lo;
+        q.prefix_producer = lead;
+        q.prefix_deadline = now + 0.50;  // fail open on next scheduler admission pass
+        stat("prefix_followers") += 1;
+        break;
+      }
+      if (q.prefix_goal) { ++skip; continue; }
+    }
     bool have_res = false, wait = false;
     AdmitResult res{};
     int64_t G = B.empty() ? 0 : goal_bucket_(B, rows, k1());
@@ -800,7 +838,7 @@ void RankScheduler::admit(double now, StepPlan& plan, int64_t& budget) {
       stat(wait ? "copy_waits" : "rejected_admit") += 1;
       return;
     }
-    waiting.pop_front();
+    if (skip) waiting.erase(waiting.begin() + (long)skip); else waiting.pop_front();
     n_admit += 1;
     q.rank = res.rank;
     q.phase = Phase::PREFILL;
@@ -1726,6 +1764,7 @@ std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<s
     int64_t settled = (cfg.async_mode && w.kind == "prefill") ? w.start + w.n : q.num_computed;
     int64_t nb = std::min<int64_t>(fdiv(settled, g.page_tokens), (int64_t)kv_->block_table(q.rid).size());
     kv_->commit(q.rid, settled, keys_upto(q, nb));
+    if (prefix_singleflight_ && w.kind == "prefill") q.prefix_published = nb;
     if (q.num_output >= q.max_new_tokens) {
       pf_discard(&q);
       q.phase = Phase::FINISHED;
