@@ -1031,4 +1031,50 @@ cudaError_t launch_ptx_c1_verify_all(cudaStream_t stream, const PtxC1VerifyArgs&
     return cudaGetLastError();
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256) k_bf16_add_lora_f32(
+    __nv_bfloat16* __restrict__ W,
+    const float* __restrict__ B,
+    const float* __restrict__ A,
+    int32_t O_sub, int32_t I_sub, int32_t R,
+    int32_t row_off, int32_t col_off, int32_t I_full,
+    float scale) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(O_sub) * I_sub;
+    if (idx >= total) return;
+    const int32_t row = static_cast<int32_t>(idx / I_sub);
+    const int32_t col = static_cast<int32_t>(idx - static_cast<int64_t>(row) * I_sub);
+    const float* bp = B + static_cast<int64_t>(row_off + row) * R;
+    const int32_t ac = col_off + col;
+    float acc = 0.0f;
+    for (int32_t k = 0; k < R; ++k) {
+        acc += bp[k] * A[static_cast<int64_t>(k) * I_full + ac];
+    }
+    W[idx] = __float2bfloat16_rn(__bfloat162float(W[idx]) + scale * acc);
+}
+
+}  // namespace
+
+cudaError_t launch_bf16_add_lora_f32(
+    cudaStream_t stream,
+    void* W_bf16,
+    const float* B_f32,
+    const float* A_f32,
+    int32_t O_sub,
+    int32_t I_sub,
+    int32_t R,
+    int32_t row_off,
+    int32_t col_off,
+    int32_t I_full,
+    float scale) {
+    const int64_t total = static_cast<int64_t>(O_sub) * I_sub;
+    if (total <= 0 || R <= 0) return cudaSuccess;
+    const int64_t grid = (total + 255) / 256;
+    k_bf16_add_lora_f32<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(W_bf16), B_f32, A_f32,
+        O_sub, I_sub, R, row_off, col_off, I_full, scale);
+    return cudaGetLastError();
+}
+
 }  // namespace fpr::pure

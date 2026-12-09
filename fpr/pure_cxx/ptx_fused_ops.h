@@ -77,4 +77,20 @@ struct PtxC1VerifyArgs {
 
 cudaError_t launch_ptx_c1_verify_all(cudaStream_t stream, const PtxC1VerifyArgs& args);
 
+// 4. Live in-memory FP32 LoRA delta merge onto BF16 weight matrix (supports TP4 row/col slices):
+//    W_bf16[row, col] += scale * sum_k B_f32[(row_off+row)*R + k] * A_f32[k*I_full + (col_off+col)]
+//    Eliminates 70s disk merge, 290 GB shard copies, and FP8 double-quantization error for pure-cxx serving!
+cudaError_t launch_bf16_add_lora_f32(
+    cudaStream_t stream,
+    void* W_bf16,
+    const float* B_f32,
+    const float* A_f32,
+    int32_t O_sub,
+    int32_t I_sub,
+    int32_t R,
+    int32_t row_off,
+    int32_t col_off,
+    int32_t I_full,
+    float scale);
+
 }  // namespace fpr::pure

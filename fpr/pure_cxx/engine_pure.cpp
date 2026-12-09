@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <sstream>
 
 #include "../engine/mixed_cxx/fpr_cabi.h"
@@ -992,6 +993,7 @@ struct HsdStepPlan {
     int32_t n_s[4] = {};
     int32_t n_t[4] = {};
     bool has_bm = false;
+    bool has_top_pk = false;
     std::vector<HsdReqEntry> reqs_by_q;  // size n_req (empty rid for pad slots)
     std::vector<int32_t> sample_src_rows[4];  // row index in x_buf (after tail compaction) per rank
     std::vector<int32_t> cs, ce, req_idx, row_req, row_local;
@@ -1001,6 +1003,11 @@ struct HsdStepPlan {
     std::vector<float> temp_h;
     std::vector<int64_t> seed_h;
     std::vector<int32_t> bm_h;
+    std::vector<float> row_top_p;
+    std::vector<int32_t> row_top_k;
+    std::vector<float> row_temp;
+    mutable std::vector<uint16_t> pk_v_logits_h;
+    mutable std::vector<int32_t> pk_bm_h;
     // Peer device pointers for GPU-side P2P all-gathers inside HSD
     void* h_all_ptrs[4] = {};
     void* g1_ptrs[4] = {};
@@ -1053,11 +1060,18 @@ struct StepExecCtx {
 
 struct ActiveReqState {
     fpr::Sampling sampling;
+    int64_t rng_seed = 0;
     std::vector<int32_t> history;
     std::vector<int32_t> drafts;
     int32_t ring_slot = -1;
     std::vector<AdmittedImage> images;
     bool vision_encoded = false;
+};
+
+struct PureLoraPair {
+    int32_t O = 0, I = 0, R = 0;
+    std::vector<float> A;  // [R, I]
+    std::vector<float> B;  // [O, R]
 };
 
 struct PureStepHandle {
@@ -1099,6 +1113,13 @@ struct FprEnginePure::Impl {
     // Per-request state tracked across steps
     std::unordered_map<fpr::Rid, ActiveReqState> reqs;
     std::vector<int32_t> free_ring_slots;
+    std::atomic<uint64_t> auto_seed_seq{
+        static_cast<uint64_t>(std::random_device{}()) ^
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
+    };
+    // Optional live in-memory LoRA checkpoint overlay (FPR_PURE_LORA_BIN=/path/to/lora.bin)
+    float lora_scale = 0.0f;
+    std::unordered_map<std::string, PureLoraPair> lora_pairs;
 
     // Persistent 4-GPU spin-wait worker pool (zero mutex/futex during active decode!)
     enum class JobKind : int { NONE = 0, FORWARD = 1, LM_HEAD = 2, DSPARK_HSD = 3, EXIT = 4 };
@@ -1259,6 +1280,44 @@ struct FprEnginePure::Impl {
                          wcache_idx.size(), wcache_total_tensors,
                          static_cast<double>(wcache_total_bytes) / (1024.0 * 1024.0 * 1024.0),
                          mono_now_s() - t0);
+        }
+
+        // 2b. Optional live in-memory LoRA overlay (FPR_PURE_LORA_BIN=/path/to/lora.bin, magic=0x41524F4C)
+        if (const char* lpath = std::getenv("FPR_PURE_LORA_BIN"); lpath && *lpath) {
+            std::FILE* lf = std::fopen(lpath, "rb");
+            if (!lf) {
+                if (err) *err = std::string("FPR_PURE_LORA_BIN cannot open: ") + lpath;
+                return false;
+            }
+            uint32_t magic = 0, ver = 0, lr = 0, ntens = 0;
+            float lalpha = 0.0f;
+            if (std::fread(&magic, 4, 1, lf) != 1 || magic != 0x41524F4Cu ||
+                std::fread(&ver, 4, 1, lf) != 1 || std::fread(&lr, 4, 1, lf) != 1 ||
+                std::fread(&lalpha, 4, 1, lf) != 1 || std::fread(&ntens, 4, 1, lf) != 1 || lr == 0) {
+                std::fclose(lf);
+                if (err) *err = std::string("FPR_PURE_LORA_BIN invalid header: ") + lpath;
+                return false;
+            }
+            lora_scale = lalpha / static_cast<float>(lr);
+            for (uint32_t i = 0; i < ntens; ++i) {
+                uint32_t nlen = 0, rows = 0, cols = 0;
+                if (std::fread(&nlen, 4, 1, lf) != 1) break;
+                std::string tname(nlen, '\0');
+                if (std::fread(tname.data(), 1, nlen, lf) != nlen ||
+                    std::fread(&rows, 4, 1, lf) != 1 || std::fread(&cols, 4, 1, lf) != 1) break;
+                std::vector<float> buf(static_cast<size_t>(rows) * cols);
+                if (std::fread(buf.data(), sizeof(float), buf.size(), lf) != buf.size()) break;
+                if (tname.size() > 7 && tname.ends_with(".lora_A")) {
+                    auto& lp = lora_pairs[tname.substr(0, tname.size() - 7)];
+                    lp.R = static_cast<int32_t>(rows); lp.I = static_cast<int32_t>(cols); lp.A = std::move(buf);
+                } else if (tname.size() > 7 && tname.ends_with(".lora_B")) {
+                    auto& lp = lora_pairs[tname.substr(0, tname.size() - 7)];
+                    lp.O = static_cast<int32_t>(rows); lp.R = static_cast<int32_t>(cols); lp.B = std::move(buf);
+                }
+            }
+            std::fclose(lf);
+            std::fprintf(stderr, "[FprEnginePure] loaded live LoRA overlay: %zu modules (r=%u, alpha=%.1f, scale=%.3f) from %s (%.2f s)\n",
+                         lora_pairs.size(), lr, lalpha, lora_scale, lpath, mono_now_s() - t0);
         }
 
         // 3. Index safetensors model directory (for norm.weight + VisionTower)
@@ -2185,7 +2244,8 @@ struct FprEnginePure::Impl {
         auto load_one = [&](const std::string& key, const std::string& tname, DevBuf* dst) -> bool {
             auto it = wcache_idx.find(key);
             if (it == wcache_idx.end()) {
-                err = "missing wcache key: " + key;
+                err = "missing wcache key: " + key +
+                      " (pass --wcache <wcache_official> and optionally FPR_PURE_LORA_BIN=<lora.bin> for fine-tuned checkpoints)";
                 return false;
             }
             const WCacheTensorEntry* te = find_tensor(it->second, tname);
@@ -2291,6 +2351,51 @@ struct FprEnginePure::Impl {
                 !load_one(exp_k, "[3]", &lw.s2)) {
                 free_stage();
                 return err;
+            }
+            // Live in-memory LoRA overlay directly onto BF16 weights BEFORE FP8/w8a16 quantization!
+            if (!lora_pairs.empty()) {
+                DevBuf dA, dB;
+                auto apply_lora = [&](const std::string& mod_name, void* dst_bf16,
+                                      int32_t O_sub, int32_t I_sub, int32_t row_off, int32_t col_off) -> bool {
+                    auto it = lora_pairs.find(mod_name);
+                    if (it == lora_pairs.end()) return true;
+                    const PureLoraPair& lp = it->second;
+                    if (lp.R <= 0 || lp.A.empty() || lp.B.empty() ||
+                        row_off + O_sub > lp.O || col_off + I_sub > lp.I) {
+                        err = "LoRA shape mismatch for " + mod_name;
+                        return false;
+                    }
+                    if (!dA.alloc(r, lp.A.size() * sizeof(float)) || !dB.alloc(r, lp.B.size() * sizeof(float))) {
+                        err = "LoRA device scratch alloc failed";
+                        return false;
+                    }
+                    cudaMemcpyAsync(dA.ptr, lp.A.data(), lp.A.size() * sizeof(float), cudaMemcpyHostToDevice, rs.stream);
+                    cudaMemcpyAsync(dB.ptr, lp.B.data(), lp.B.size() * sizeof(float), cudaMemcpyHostToDevice, rs.stream);
+                    if (launch_bf16_add_lora_f32(rs.stream, dst_bf16,
+                                                 static_cast<const float*>(dB.ptr),
+                                                 static_cast<const float*>(dA.ptr),
+                                                 O_sub, I_sub, lp.R, row_off, col_off, lp.I, lora_scale) != cudaSuccess) {
+                        err = "LoRA merge kernel failed for " + mod_name;
+                        return false;
+                    }
+                    cudaStreamSynchronize(rs.stream);
+                    return true;
+                };
+                const std::string lpfx = "layers." + sl + ".";
+                uint8_t* wqkv_p = static_cast<uint8_t*>(lw.wqkv_a.ptr);
+                uint8_t* sw13_p = static_cast<uint8_t*>(lw.sw13.ptr);
+                if (!apply_lora(lpfx + "attn.wq_a", wqkv_p, kQLora, kHidden, 0, 0) ||
+                    !apply_lora(lpfx + "attn.wkv", wqkv_p + static_cast<size_t>(kQLora) * kHidden * 2, kKvLora, kHidden, 0, 0) ||
+                    !apply_lora(lpfx + "attn.wq_b", lw.wq_b.ptr, kNumHeads * kHeadDim, kQLora, 0, 0) ||
+                    !apply_lora(lpfx + "attn.wo_b", lw.wo_b.ptr, kHidden, kOGroups * kOLora, 0, 0) ||
+                    !apply_lora(lpfx + "ffn.shared_experts.w1", sw13_p, kSharedInterLocal, kHidden, r * kSharedInterLocal, 0) ||
+                    !apply_lora(lpfx + "ffn.shared_experts.w3", sw13_p + static_cast<size_t>(kSharedInterLocal) * kHidden * 2,
+                                kSharedInterLocal, kHidden, r * kSharedInterLocal, 0) ||
+                    !apply_lora(lpfx + "ffn.shared_experts.w2", lw.sw2.ptr, kHidden, kSharedInterLocal, 0, r * kSharedInterLocal) ||
+                    !apply_lora(lpfx + "ffn.gate", lw.gate_w.ptr, kNumExperts, kHidden, 0, 0)) {
+                    free_stage();
+                    return err;
+                }
             }
             if (!bias_vl_host[L].empty()) {
                 if (!lw.bias_vl.alloc(r, kNumExperts * sizeof(float)) ||
@@ -2866,6 +2971,15 @@ struct FprEnginePure::Impl {
         for (const auto& nr : in.new_reqs) {
             ActiveReqState st;
             st.sampling = nr.sampling;
+            if (nr.sampling.seed >= 0) {
+                st.rng_seed = nr.sampling.seed;
+            } else {
+                uint64_t z = (auto_seed_seq.fetch_add(1, std::memory_order_relaxed) + 1ULL) * 0x9e3779b97f4a7c15ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                st.rng_seed = static_cast<int64_t>(z & 0x7fffffffffffffffULL);
+            }
             st.history = nr.prompt;
             if (!free_ring_slots.empty()) {
                 st.ring_slot = free_ring_slots.back();
@@ -3343,6 +3457,10 @@ struct FprEnginePure::Impl {
             hp.g_p0.assign(hp.n_req, 0);
             hp.temp_h.assign(kHsdMaxMr, 0.0f);
             hp.seed_h.assign(kHsdMaxMr, 0);
+            hp.has_top_pk = false;
+            hp.row_top_p.assign(hp.T, 1.0f);
+            hp.row_top_k.assign(hp.T, kVocabSize);
+            hp.row_temp.assign(hp.T, 0.0f);
 
             // Default pad entries -> rank's sink slot (temp=0.0f, tok_j=-1)
             for (int r = 0; r < W; ++r) {
@@ -3406,8 +3524,22 @@ struct FprEnginePure::Impl {
                     }
                     if (rit != reqs.end()) {
                         const float t_req = static_cast<float>(rit->second.sampling.temperature);
-                        hp.temp_h[gslot] = (t_req > 1e-6f) ? t_req : 0.0f;
-                        hp.seed_h[gslot] = (rit->second.sampling.seed >= 0) ? rit->second.sampling.seed : 0;
+                        const float t_eff = (t_req > 1e-6f) ? t_req : 0.0f;
+                        hp.temp_h[gslot] = t_eff;
+                        hp.seed_h[gslot] = rit->second.rng_seed;
+                        const float tp_req = (rit->second.sampling.top_p > 0.0 && rit->second.sampling.top_p < 1.0)
+                                                 ? static_cast<float>(rit->second.sampling.top_p) : 1.0f;
+                        const int32_t tk_req = (rit->second.sampling.top_k > 0 && rit->second.sampling.top_k < kVocabSize)
+                                                   ? static_cast<int32_t>(rit->second.sampling.top_k) : kVocabSize;
+                        if (t_eff > 0.0f && (tp_req < 1.0f || tk_req < kVocabSize)) {
+                            hp.has_top_pk = true;
+                            for (int32_t jj = 0; jj < n_srows; ++jj) {
+                                const int32_t row = r * hp.S_pad + srows[jj];
+                                hp.row_top_p[row] = tp_req;
+                                hp.row_top_k[row] = tk_req;
+                                hp.row_temp[row] = t_eff;
+                            }
+                        }
                     }
                     // Drafting window table (NBW=6 pages covering [Q-128, Q+k))
                     const int64_t qmin = p0 + 1;
@@ -3552,8 +3684,8 @@ struct FprEnginePure::Impl {
                         } else {
                             for (const auto& kv : probs) kept += kv.first;
                         }
-                        uint64_t seed = (rit != reqs.end() && rit->second.sampling.seed >= 0)
-                                            ? static_cast<uint64_t>(rit->second.sampling.seed)
+                        uint64_t seed = (rit != reqs.end())
+                                            ? static_cast<uint64_t>(rit->second.rng_seed)
                                             : static_cast<uint64_t>(in.step * 1315423911ULL + s);
                         int64_t pos_step = (rit != reqs.end()) ? static_cast<int64_t>(rit->second.history.size()) : in.step;
                         uint32_t u32 = tl_rand32(static_cast<uint32_t>(seed ^ (seed >> 32)),
@@ -3681,7 +3813,7 @@ struct FprEnginePure::Impl {
         const int32_t n_req = hp.n_req;
         const int32_t Rd = hp.Rd;
         const int32_t Tall = W * Rd;
-        const bool use_graph = (kUseHsdGraph && !hp.has_bm && hp.NT_b <= 640);
+        const bool use_graph = (kUseHsdGraph && !hp.has_bm && !hp.has_top_pk && hp.NT_b <= 640);
         const int32_t NT = use_graph ? hp.NT_b : hp.n_t[r];
         const int32_t n_s = hp.n_s[r];
         const float* cs0 = static_cast<const float*>(rs.cos_sin_c0.ptr);
@@ -3863,13 +3995,90 @@ struct FprEnginePure::Impl {
         }
         hmark(1); hadd(0, 0, 1);
 
-        const int32_t* bm_ptr = hp.has_bm ? static_cast<const int32_t*>(rs.hsd_tb_bm.ptr) : nullptr;
         const int64_t bm_stride = (kVocabSize + 31) / 32;
+        bool effective_has_bm = hp.has_bm;
+        if (hp.has_top_pk) {
+            if (r == 0) {
+                hp.pk_v_logits_h.resize(static_cast<size_t>(T) * kVocabSize);
+                hp.pk_bm_h.resize(static_cast<size_t>(T) * bm_stride);
+            }
+            barrier_wait(local_sense);
+            for (int32_t row = 0; row < T; ++row) {
+                if (hp.row_temp[row] > 0.0f && (hp.row_top_p[row] < 1.0f || hp.row_top_k[row] < kVocabSize)) {
+                    cudaMemcpyAsync(hp.pk_v_logits_h.data() + static_cast<size_t>(row) * kVocabSize + r * kVocabShard,
+                                    static_cast<const uint8_t*>(rs.hsd_v_logits.ptr) + static_cast<size_t>(row) * kVocabShard * 2,
+                                    static_cast<size_t>(kVocabShard) * 2, cudaMemcpyDeviceToHost, st);
+                }
+            }
+            cudaStreamSynchronize(st);
+            barrier_wait(local_sense);
+            if (r == 0) {
+                std::vector<std::pair<float, int32_t>> probs;
+                probs.reserve(2048);
+                for (int32_t row = 0; row < T; ++row) {
+                    int32_t* dst_bm = hp.pk_bm_h.data() + static_cast<size_t>(row) * bm_stride;
+                    const int32_t* src_bm = hp.has_bm ? (hp.bm_h.data() + static_cast<size_t>(row) * bm_stride) : nullptr;
+                    const bool need_pk = (hp.row_temp[row] > 0.0f && (hp.row_top_p[row] < 1.0f || hp.row_top_k[row] < kVocabSize));
+                    if (!need_pk) {
+                        if (src_bm) std::memcpy(dst_bm, src_bm, static_cast<size_t>(bm_stride) * sizeof(int32_t));
+                        else std::memset(dst_bm, 0xFF, static_cast<size_t>(bm_stride) * sizeof(int32_t));
+                        continue;
+                    }
+                    std::memset(dst_bm, 0, static_cast<size_t>(bm_stride) * sizeof(int32_t));
+                    const uint16_t* row_l = hp.pk_v_logits_h.data() + static_cast<size_t>(row) * kVocabSize;
+                    const float inv_t = 1.0f / hp.row_temp[row];
+                    float max_l = -std::numeric_limits<float>::infinity();
+                    int32_t best_v = 0;
+                    for (int32_t v = 0; v < kVocabSize; ++v) {
+                        if (src_bm && !((src_bm[v >> 5] >> (v & 31)) & 1)) continue;
+                        uint32_t bits = static_cast<uint32_t>(row_l[v]) << 16;
+                        float x; std::memcpy(&x, &bits, 4);
+                        if (std::isfinite(x) && x > max_l) { max_l = x; best_v = v; }
+                    }
+                    probs.clear();
+                    double sum_p = 0.0;
+                    for (int32_t v = 0; v < kVocabSize; ++v) {
+                        if (src_bm && !((src_bm[v >> 5] >> (v & 31)) & 1)) continue;
+                        uint32_t bits = static_cast<uint32_t>(row_l[v]) << 16;
+                        float x; std::memcpy(&x, &bits, 4);
+                        if (!std::isfinite(x)) continue;
+                        float p = std::exp((x - max_l) * inv_t);
+                        if (p > 1e-12f) { probs.emplace_back(p, v); sum_p += p; }
+                    }
+                    if (probs.empty()) {
+                        dst_bm[best_v >> 5] |= (1 << (best_v & 31));
+                    } else {
+                        std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) {
+                            return a.first > b.first || (a.first == b.first && a.second < b.second);
+                        });
+                        const int32_t tk = hp.row_top_k[row];
+                        if (static_cast<int32_t>(probs.size()) > tk) {
+                            probs.resize(tk);
+                            sum_p = 0.0;
+                            for (const auto& kv : probs) sum_p += kv.first;
+                        }
+                        double kept = 0.0;
+                        const double thresh = static_cast<double>(hp.row_top_p[row]) * sum_p;
+                        for (size_t i = 0; i < probs.size(); ++i) {
+                            const int32_t vid = probs[i].second;
+                            dst_bm[vid >> 5] |= (1 << (vid & 31));
+                            kept += probs[i].first;
+                            if (hp.row_top_p[row] < 1.0f && kept >= thresh) break;
+                        }
+                    }
+                }
+            }
+            barrier_wait(local_sense);
+            cudaMemcpyAsync(rs.hsd_tb_bm.ptr, hp.pk_bm_h.data(),
+                            static_cast<size_t>(T) * bm_stride * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            effective_has_bm = true;
+        }
+        const int32_t* bm_ptr = effective_has_bm ? static_cast<const int32_t*>(rs.hsd_tb_bm.ptr) : nullptr;
         static const bool kPtxC1Verify = []() {
             const char* e = std::getenv("FPR_PURE_PTX_C1_VERIFY");
             return (e && std::atoi(e) != 0);
         }();
-        if (kPtxC1Verify && use_c1_vdtail && !hp.has_bm && T <= 8 && n_req <= 4 && rs.c1v_xloc.ptr) {
+        if (kPtxC1Verify && use_c1_vdtail && !effective_has_bm && T <= 8 && n_req <= 4 && rs.c1v_xloc.ptr) {
             PtxC1VerifyArgs va{};
             va.logits_bf16 = rs.hsd_v_logits.ptr;
             va.logits_stride = kVocabShard;
