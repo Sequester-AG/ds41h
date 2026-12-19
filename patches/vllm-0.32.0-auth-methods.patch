@@ -1,0 +1,72 @@
+--- vllm/entrypoints/serve/middleware/authenticate.py
++++ vllm/entrypoints/serve/middleware/authenticate.py
+@@ -8,9 +8,6 @@
+ from starlette.responses import JSONResponse
+ from starlette.types import ASGIApp, Receive, Scope, Send
+
+-# Default deny: stock guards only /v1, /v2, /inference and /cohere, which leaves /invocations and /scale_elastic_ep open.
+-UNGUARDED_PATHS = frozenset({"/health"})
+-
+
+ class AuthenticationMiddleware:
+     """Pure ASGI middleware that authenticates each request by checking
+@@ -18,9 +15,7 @@
+
+     Notes
+     -----
+-    There are two cases in which authentication is skipped:
+-        1. The HTTP method is OPTIONS.
+-        2. The request path is in UNGUARDED_PATHS (/health).
++    Only the GET /health probe is public.
+
+     """
+
+@@ -46,10 +41,7 @@
+         return token_match
+
+     def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
+-        if (
+-            scope["type"] not in ("http", "websocket")
+-            or scope.get("method") == "OPTIONS"
+-        ):
++        if scope["type"] not in ("http", "websocket"):
+             # scope["type"] can be "lifespan" or "startup" for example,
+             # in which case we don't need to do anything
+             return self.app(scope, receive, send)
+@@ -57,7 +49,8 @@
+         url_path = scope["path"].removeprefix(root_path)
+         headers = Headers(scope=scope)
+         # Type narrow to satisfy mypy.
+-        if url_path not in UNGUARDED_PATHS and not self.verify_token(headers):
++        health_probe = scope.get("method") == "GET" and url_path == "/health"
++        if not health_probe and not self.verify_token(headers):
+             response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
+             return response(scope, receive, send)
+         return self.app(scope, receive, send)
+--- vllm/entrypoints/serve/middleware/register.py
++++ vllm/entrypoints/serve/middleware/register.py
+@@ -28,12 +28,6 @@
+         allow_methods=args.allowed_methods,
+         allow_headers=args.allowed_headers,
+     )
+-
+-    # Ensure --api-key option from CLI takes precedence over VLLM_API_KEY
+-    if tokens := [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]:
+-        from .authenticate import AuthenticationMiddleware
+-
+-        app.add_middleware(AuthenticationMiddleware, tokens=tokens)
+
+     if args.enable_request_id_headers:
+         from .x_request_id import XRequestIdMiddleware
+@@ -73,3 +67,11 @@
+             raise ValueError(
+                 f"Invalid middleware {middleware}. Must be a function or a class."
+             )
++
++    # Starlette runs the last middleware added first. Authenticate before
++    # route filters, mounted applications and CORS.
++    # Ensure --api-key option from CLI takes precedence over VLLM_API_KEY
++    if tokens := [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]:
++        from .authenticate import AuthenticationMiddleware
++
++        app.add_middleware(AuthenticationMiddleware, tokens=tokens)

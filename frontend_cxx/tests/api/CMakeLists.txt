@@ -1,0 +1,6 @@
+if(TARGET fe_api)
+  add_executable(test_api_auth test_auth.cpp)
+  target_link_libraries(test_api_auth PRIVATE fe_api)
+  add_test(NAME api_auth COMMAND test_api_auth)
+  set_tests_properties(api_auth PROPERTIES TIMEOUT 15)
+endif()

@@ -208,12 +208,6 @@ void App::route_models(Ctx& c) {
 }
 
 void App::handle(std::shared_ptr<http::Request> req, std::shared_ptr<http::Response> resp) {
-  // ---- EdgeGuard parity
-  if (!cfg_.route_allow.empty() && !route_allowed(cfg_.route_allow, req->path)) {
-    resp->send(404, {{"content-type", "application/json"}, {"content-length", std::to_string(kEdgeGuardBody.size())}},
-               std::string(kEdgeGuardBody));
-    return;
-  }
   Ctx c{req, resp, req->path};
   auto t0 = std::chrono::steady_clock::now();
   // strip it for routing and auth (Starlette get_route_path).
@@ -223,8 +217,8 @@ void App::handle(std::shared_ptr<http::Request> req, std::shared_ptr<http::Respo
   }
   const std::string& m = req->method;
   const std::string& p = c.route_path;
-  // ---- AuthenticationMiddleware (patched: every path except /health; OPTIONS skipped) ----
-  if (!api_key_hashes_.empty() && m != "OPTIONS" && p != "/health") {
+  // Authenticate before EdgeGuard and route dispatch. Only the watchdog GET is public.
+  if (!api_key_hashes_.empty() && !(m == "GET" && p == "/health")) {
     bool ok = false;
     if (const std::string* auth = req->header("authorization"); auth && !auth->empty()) {
       size_t sp = auth->find(' ');
@@ -244,6 +238,12 @@ void App::handle(std::shared_ptr<http::Request> req, std::shared_ptr<http::Respo
                  body);
       return;
     }
+  }
+  // ---- EdgeGuard parity
+  if (!cfg_.route_allow.empty() && !route_allowed(cfg_.route_allow, req->path)) {
+    resp->send(404, {{"content-type", "application/json"}, {"content-length", std::to_string(kEdgeGuardBody.size())}},
+               std::string(kEdgeGuardBody));
+    return;
   }
   std::string handler_label;  // for http_* metrics
   int status_for_metrics = 0;

@@ -38,7 +38,7 @@ struct Config {
   bool bounded_store = false;    // --middleware adapter.responses_store.BoundedStore present
   // fingerprint ("vllm-0.32.0-<hash8>"); FE_SYSTEM_FINGERPRINT overrides (see DEVIATIONS.md)
   std::optional<std::string> system_fingerprint;
-  // EdgeGuard parity: route allowlist checked before auth. Empty = every route (default).
+  // EdgeGuard parity: route allowlist checked after auth. Empty = every route (default).
   // FE_ROUTE_ALLOW="/v1/,/health,/metrics,/version": an entry ending in "/" allows paths under it that
   // posixpath.normpath leaves unchanged (up to a trailing "/"); any other entry matches exactly. "edgeguard" = that
   // list; "off" = none. Without FE_ROUTE_ALLOW, vLLM's --middleware ...edge_guard.EdgeGuard selects the EdgeGuard list.
